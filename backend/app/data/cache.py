@@ -266,8 +266,16 @@ class CacheManager:
         return f"quote:{symbol.upper()}"
 
     @staticmethod
-    def ohlcv_key(symbol: str, period: str, interval: str, adjustment_mode: str | None = None) -> str:
+    def ohlcv_key(
+        symbol: str,
+        period: str,
+        interval: str,
+        adjustment_mode: str | None = None,
+        provider: str | None = None,
+    ) -> str:
         base = f"ohlcv:{symbol.upper()}:{period}:{interval}"
+        if provider:
+            base = f"{base}:{provider.upper()}"
         if adjustment_mode:
             return f"{base}:{adjustment_mode.upper()}"
         return base

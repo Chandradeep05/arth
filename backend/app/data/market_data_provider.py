@@ -26,8 +26,58 @@ class DataStatus(Enum):
 class AdjustmentMode(str, Enum):
     RAW_EXCHANGE = "RAW_EXCHANGE"
     SPLIT_ADJUSTED = "SPLIT_ADJUSTED"
+    DIVIDEND_ADJUSTED = "DIVIDEND_ADJUSTED"
     DIVIDEND_SPLIT_ADJUSTED = "DIVIDEND_SPLIT_ADJUSTED"
     UNVERIFIED = "UNVERIFIED"
+
+
+class AdjustmentModeConflictError(ValueError):
+    """Raised when OHLCV datasets have missing, unverified, or conflicting AdjustmentModes."""
+
+
+def ensure_consistent_adjustment_mode(
+    datasets: Any,
+    *,
+    allow_unverified: bool = False,
+) -> AdjustmentMode:
+    """Validate that all non-empty OHLCV DataFrames share a single compatible AdjustmentMode."""
+    if isinstance(datasets, dict):
+        items = list(datasets.items())
+    else:
+        items = [(f"dataset_{idx}", df) for idx, df in enumerate(datasets)]
+
+    observed: dict[str, AdjustmentMode] = {}
+    for label, df in items:
+        if df is None or (isinstance(df, pd.DataFrame) and df.empty):
+            continue
+        raw_mode = df.attrs.get("adjustment_mode") if hasattr(df, "attrs") and isinstance(df.attrs, dict) else None
+        if not raw_mode:
+            raise AdjustmentModeConflictError(
+                f"Dataset '{label}' is missing attrs['adjustment_mode']; refusing implicit mixing."
+            )
+        try:
+            mode = AdjustmentMode(str(raw_mode))
+        except ValueError as exc:
+            raise AdjustmentModeConflictError(
+                f"Dataset '{label}' has unrecognized adjustment_mode={raw_mode!r}."
+            ) from exc
+        if mode == AdjustmentMode.UNVERIFIED and not allow_unverified:
+            raise AdjustmentModeConflictError(
+                f"Dataset '{label}' has adjustment_mode=UNVERIFIED; refusing unverified adjustment policy."
+            )
+        observed[str(label)] = mode
+
+    if not observed:
+        raise AdjustmentModeConflictError("No non-empty OHLCV datasets supplied for adjustment validation.")
+
+    distinct = set(observed.values())
+    if len(distinct) > 1:
+        detail = ", ".join(f"{k}={v.value}" for k, v in observed.items())
+        raise AdjustmentModeConflictError(
+            f"Incompatible OHLCV adjustment modes across datasets: {detail}"
+        )
+    return next(iter(distinct))
+
 
 @dataclass
 class DataResult:
@@ -35,6 +85,8 @@ class DataResult:
     status: DataStatus
     source: str | None = None
     reason: str | None = None
+    adjustment_mode: str | None = None
+    diagnostics: Any | None = None
 
     @property
     def available(self) -> bool:
@@ -503,6 +555,39 @@ class MarketDataProvider:
 
         return DataResult(None, DataStatus.UNAVAILABLE_PROVIDER, chain[0] if chain else None, "No quote available")
 
+    @staticmethod
+    def adjustment_mode_for_provider(
+        provider: str | None,
+        interval: str = "1d",
+        data: Any = None,
+    ) -> str:
+        """Return explicit AdjustmentMode policy for a provider + interval without silent upgrades."""
+        if provider == "twelvedata":
+            # TwelveData /time_series sends `adjust=splits` for daily/weekly/monthly
+            # bars (1d/1wk/1mo -> SPLIT_ADJUSTED), whereas intraday and unrecognized
+            # intervals are NOT split-adjusted per TwelveData docs and remain UNVERIFIED.
+            from app.data.adapters.twelvedata import TwelveDataAdapter
+            adj_mode = TwelveDataAdapter.adjustment_mode_for_interval(interval)
+            if isinstance(data, dict) and data.get("adjustment_mode"):
+                raw_adj = str(data["adjustment_mode"])
+                if raw_adj in {m.value for m in AdjustmentMode}:
+                    adj_mode = raw_adj
+            return adj_mode
+        if provider == "nse":
+            return AdjustmentMode.RAW_EXCHANGE.value
+        if provider == "upstox":
+            # Upstox /v3/historical-candle sends no adjustment parameter and has not
+            # been empirically verified against authenticated split/dividend histories.
+            return AdjustmentMode.UNVERIFIED.value
+        return AdjustmentMode.UNVERIFIED.value
+
+    def get_history_cache_identity(self, symbol: str, interval: str = "1d") -> tuple[str | None, str]:
+        """Return primary history (provider, adjustment_mode) used to segregate OHLCV cache keys."""
+        norm = self._normalize_symbol(symbol)
+        chain = self._get_chain(norm, "history")
+        primary = chain[0] if chain else None
+        return primary, self.adjustment_mode_for_provider(primary, interval)
+
     async def get_history(self, symbol: str, period: str = '1y', interval: str = '1d') -> DataResult:
         symbol = self._normalize_symbol(symbol)
         from app.core.instrument_resolver import resolve_instrument
@@ -511,28 +596,17 @@ class MarketDataProvider:
         chain = self._get_chain(symbol, "history")
         for provider in chain:
             try:
-                adj_mode = AdjustmentMode.UNVERIFIED.value
                 if provider == "twelvedata":
-                    # TwelveData /time_series sends `adjust=splits` for daily/weekly/monthly
-                    # bars (1d/1wk/1mo -> SPLIT_ADJUSTED), whereas intraday and unrecognized
-                    # intervals are NOT split-adjusted per TwelveData docs and remain UNVERIFIED.
-                    from app.data.adapters.twelvedata import TwelveDataAdapter
-                    adj_mode = TwelveDataAdapter.adjustment_mode_for_interval(interval)
                     data = await self._twelve.get_ohlcv(symbol, period=period, interval=interval)
-                    if isinstance(data, dict) and data.get("adjustment_mode"):
-                        raw_adj = str(data["adjustment_mode"])
-                        if raw_adj in {m.value for m in AdjustmentMode}:
-                            adj_mode = raw_adj
                 elif provider == "nse":
-                    adj_mode = AdjustmentMode.RAW_EXCHANGE.value
                     data = await self._nse.get_ohlcv(symbol, period=period)
                 elif provider == "upstox":
-                    adj_mode = AdjustmentMode.RAW_EXCHANGE.value
                     upstox = self._get_upstox()
                     data = await upstox.get_ohlcv(symbol, period=period, interval=interval) if upstox else None
                 else:
                     data = None
 
+                adj_mode = self.adjustment_mode_for_provider(provider, interval, data=data)
                 df = normalize_ohlcv(data, source=provider, adjustment_mode=adj_mode)
                 if df is not None and not df.empty:
                     # Enforce corporate action discontinuity filtering (e.g. Tata Motors demerger quarantine)
@@ -552,7 +626,7 @@ class MarketDataProvider:
                             if df.empty:
                                 continue
 
-                    return DataResult(df, DataStatus.SUCCESS, provider)
+                    return DataResult(df, DataStatus.SUCCESS, provider, adjustment_mode=adj_mode)
             except Exception as e:
                 logger.warning("history_provider_failed", provider=provider, symbol=symbol, error=str(e))
 

@@ -250,7 +250,17 @@ async def get_ohlcv(
 ):
     """Get historical OHLCV data for charting."""
     cache = CacheManager(redis)
-    cache_key = cache.ohlcv_key(symbol, period, interval)
+    if hasattr(market_data, "get_history_cache_identity"):
+        primary_provider, expected_adj = market_data.get_history_cache_identity(symbol, interval)
+    else:
+        primary_provider, expected_adj = None, "UNVERIFIED"
+    cache_key = cache.ohlcv_key(
+        symbol,
+        period,
+        interval,
+        adjustment_mode=expected_adj,
+        provider=primary_provider,
+    )
     cache_hit = False
 
     def _normalize_ohlcv_bar(raw: dict) -> dict | None:
@@ -348,10 +358,22 @@ async def get_ohlcv(
         elif isinstance(df, list):
             bars = [_normalize_ohlcv_bar(b) for b in df if _normalize_ohlcv_bar(b)]
 
+        actual_adj = (
+            getattr(result, "adjustment_mode", None)
+            or (df.attrs.get("adjustment_mode") if hasattr(df, "attrs") and isinstance(df.attrs, dict) else None)
+            or expected_adj
+        )
+        write_key = cache.ohlcv_key(
+            symbol,
+            period,
+            interval,
+            adjustment_mode=actual_adj,
+            provider=source_name or primary_provider,
+        )
         # Cache as a dict wrapper so CacheManager can add metadata
         await cache.set(
-            cache_key,
-            {"bars": bars, "_source": source_name},
+            write_key,
+            {"bars": bars, "_source": source_name, "_adjustment_mode": actual_adj},
             ttl=settings.redis_cache_ttl_indicators,
         )
 

@@ -99,11 +99,28 @@ class RiskEngine:
             result = await self._data.get_company_info(symbol)
             return result.data if result.available else None
 
+        if hasattr(self._data, "get_history_cache_identity"):
+            primary_provider, expected_adj = self._data.get_history_cache_identity(symbol, "1d")
+        else:
+            primary_provider, expected_adj = None, "UNVERIFIED"
+        expected_ohlcv_key = cache.ohlcv_key(
+            symbol,
+            "3mo",
+            "1d",
+            adjustment_mode=expected_adj,
+            provider=primary_provider,
+        )
+
         async def _fetch_ohlcv(symbol, period="3mo", interval="1d", **kw):
             result = await self._data.get_history(symbol, period=period, interval=interval)
             if not result.available or result.data is None:
                 return None
             df = result.data
+            actual_adj = (
+                getattr(result, "adjustment_mode", None)
+                or (df.attrs.get("adjustment_mode") if isinstance(getattr(df, "attrs", None), dict) else None)
+                or expected_adj
+            )
             # Serialize DataFrame to cache-safe canonical dict-of-records matching OHLCVBar
             if isinstance(df, pd.DataFrame) and not df.empty:
                 bars = []
@@ -116,7 +133,11 @@ class RiskEngine:
                         "close": float(row["Close"]),
                         "volume": int(row["Volume"]),
                     })
-                return {"bars": bars}
+                return {
+                    "bars": bars,
+                    "_source": result.source or primary_provider,
+                    "_adjustment_mode": actual_adj,
+                }
             return None
 
         company = await cache.get_or_fetch(
@@ -127,22 +148,45 @@ class RiskEngine:
         )
 
         ohlcv_result = await cache.get_or_fetch(
-            key=cache.ohlcv_key(symbol, "3mo", "1d"),
+            key=expected_ohlcv_key,
             fetch_func=_fetch_ohlcv,
             ttl=300,  # 5 min — price data
             symbol=symbol, period="3mo", interval="1d",
         )
 
-        # Unwrap OHLCV from cache format → reconstruct DataFrame
+        # Unwrap OHLCV from cache format → reconstruct DataFrame preserving provenance
         ohlcv = None
         if isinstance(ohlcv_result, dict):
-            ohlcv_result.pop("_cache_hit", None)
+            was_cache_hit = bool(ohlcv_result.pop("_cache_hit", False))
             ohlcv_result.pop("_cached_at", None)
-            ohlcv_result.pop("_cache_source", None)
+            cache_source_meta = ohlcv_result.pop("_cache_source", None)
+            prov_source = ohlcv_result.pop("_source", None) or cache_source_meta or primary_provider or "cache"
+            prov_adj = ohlcv_result.pop("_adjustment_mode", None) or expected_adj
+            if not was_cache_hit and (
+                prov_source != primary_provider or prov_adj != expected_adj
+            ):
+                # Fallback provider differed from expected primary cache identity: segregate keys.
+                actual_ohlcv_key = cache.ohlcv_key(
+                    symbol,
+                    "3mo",
+                    "1d",
+                    adjustment_mode=prov_adj,
+                    provider=prov_source,
+                )
+                await cache.delete(expected_ohlcv_key)
+                await cache.set(
+                    actual_ohlcv_key,
+                    {
+                        "bars": ohlcv_result.get("bars"),
+                        "_source": prov_source,
+                        "_adjustment_mode": prov_adj,
+                    },
+                    ttl=300,
+                )
             bars = ohlcv_result.get("bars")
             if bars and isinstance(bars, list):
                 from app.data.market_data_provider import normalize_ohlcv
-                ohlcv = normalize_ohlcv(bars, "cache")
+                ohlcv = normalize_ohlcv(bars, source=prov_source, adjustment_mode=prov_adj)
         elif isinstance(ohlcv_result, pd.DataFrame):
             ohlcv = ohlcv_result
 
