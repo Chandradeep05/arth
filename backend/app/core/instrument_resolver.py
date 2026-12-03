@@ -674,7 +674,18 @@ def detect_unexplained_price_discontinuities(
             )
         elif abs_lr >= log_return_threshold:
             if adj_str in ("SPLIT_ADJUSTED", "DIVIDEND_SPLIT_ADJUSTED"):
-                if persistent_regime_shift or tail_persistent_shift or abs_lr >= 0.50:
+                # Require structural isolation (not chaotic IID/bar-to-bar noise where pre/post steps
+                # oscillate just as wildly as the candidate bar) before splitting an adjusted feed.
+                structurally_isolated = (
+                    (pre_median_move <= 0.0 or abs_lr >= 2.5 * pre_median_move)
+                    and (len(post_slice) < 2 or post_median_move <= 0.45 * abs_lr)
+                )
+                is_structural_demerger = structurally_isolated and (
+                    persistent_regime_shift
+                    or tail_persistent_shift
+                    or (len(post_slice) == 1 and abs_lr >= 0.50)
+                )
+                if is_structural_demerger:
                     events.append(
                         DiscontinuityEvent(
                             timestamp=str(ts_curr),
