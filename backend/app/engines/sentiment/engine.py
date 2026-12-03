@@ -76,15 +76,25 @@ class SentimentEngine:
     def __init__(self):
         self._data = market_data
 
-    async def analyze(self, symbol: str) -> Dict[str, Any]:
+    async def analyze(
+        self,
+        symbol: str,
+        information_cutoff: Any = None,
+    ) -> Dict[str, Any]:
         """Compute sentiment score for a symbol.
 
         Phase 2 upgrade: fetches Yahoo Finance news, classifies with keywords
         (Groq LLM classification is optional — used when API key is available),
-        applies source credibility and time decay.
+        applies source credibility and time decay. When ``information_cutoff``
+        is supplied, enforces strict point-in-time news filtering and evaluates
+        time decay relative to the cutoff timestamp rather than wall-clock time.
         """
+        from app.core.pit import enforce_news_cutoff, parse_pit_timestamp
         from app.data.cache import CacheManager
         from app.dependencies import get_redis
+
+        cutoff_utc = parse_pit_timestamp(information_cutoff, require_tz=True) if information_cutoff is not None else None
+        ref_ts = cutoff_utc.timestamp() if cutoff_utc is not None else time.time()
 
         redis = await get_redis()
         cache = CacheManager(redis)
@@ -114,7 +124,9 @@ class SentimentEngine:
         total_weight = 0.0
 
         # ── 1. Fetch news ──
-        news_items = await self._fetch_news(symbol)
+        news_items = await self._fetch_news(symbol, information_cutoff=cutoff_utc)
+        if cutoff_utc is not None:
+            news_items, _pit_stats = enforce_news_cutoff(news_items, cutoff_utc)
         for item in news_items:
             title = item.get("title", "")
             publisher = item.get("publisher", "Unknown")
@@ -128,9 +140,9 @@ class SentimentEngine:
             # Source credibility
             credibility = _get_credibility(publisher)
 
-            # Time decay
+            # Time decay evaluated against PIT cutoff (or current time when live)
             if pub_time:
-                hours_old = (time.time() - pub_time) / 3600
+                hours_old = max(0.0, (ref_ts - float(pub_time)) / 3600.0)
                 decay = _time_decay(hours_old)
             else:
                 decay = 0.5
@@ -209,12 +221,22 @@ class SentimentEngine:
             "news_available": news_available,
             "methodology": methodology,
             "sources": sources[:15],
-            "computed_at": datetime.now(timezone.utc).isoformat(),
+            "computed_at": (cutoff_utc or datetime.now(timezone.utc)).isoformat(),
         }
 
-    async def _fetch_news(self, symbol: str) -> List[Dict[str, Any]]:
+    async def _fetch_news(
+        self,
+        symbol: str,
+        information_cutoff: Any = None,
+    ) -> List[Dict[str, Any]]:
         """Fetch news for a symbol via the unified data provider."""
-        result = await self._data.get_news(symbol)
+        if information_cutoff is not None:
+            try:
+                result = await self._data.get_news(symbol, information_cutoff=information_cutoff)
+            except TypeError:
+                result = await self._data.get_news(symbol)
+        else:
+            result = await self._data.get_news(symbol)
         if result.available and result.data:
             return result.data[:15]
         if result.status == DataStatus.UNSUPPORTED_CAPABILITY:

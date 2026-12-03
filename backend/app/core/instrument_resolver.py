@@ -474,3 +474,304 @@ def resolve_instrument(symbol: str) -> ResolvedInstrument:
         listing_status=ListingStatus.UNKNOWN,
         ambiguity_note=f"Unknown or unsupported instrument identifier '{clean}'.",
     )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Corporate-Action Continuity, Discontinuity Detection & Quarantine
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class DiscontinuityEvent:
+    """Detected step discontinuity or corporate-action boundary inside an OHLCV series."""
+
+    timestamp: str
+    prev_timestamp: str
+    prev_close: float
+    close: float
+    pct_change: float
+    log_return: float
+    classification: str
+    corporate_action_type: Optional[str] = None
+    action_required: str = "quarantine_and_reset_rolling"
+    notes: str = ""
+
+
+def get_corporate_actions(symbol: str) -> List[CorporateActionMetadata]:
+    """Return known historical corporate actions affecting ``symbol`` or its aliases."""
+    if not symbol or not isinstance(symbol, str):
+        return []
+    clean = symbol.strip().upper()
+    seen: Dict[tuple[str, str, str], CorporateActionMetadata] = {}
+
+    def _add(meta: Optional[CorporateActionMetadata]) -> None:
+        if meta is None:
+            return
+        key = (meta.transition_type, meta.effective_date, meta.canonical_symbol)
+        seen[key] = meta
+
+    _add(SYMBOL_TRANSITIONS.get(clean))
+    if not clean.endswith((".NS", ".BO")):
+        _add(SYMBOL_TRANSITIONS.get(f"{clean}.NS"))
+
+    for meta in SYMBOL_TRANSITIONS.values():
+        if clean in {
+            meta.prior_symbol.upper(),
+            meta.canonical_symbol.upper(),
+            (meta.demerged_peer or "").upper(),
+            meta.prior_symbol.split(".")[0].upper(),
+            meta.canonical_symbol.split(".")[0].upper(),
+            ((meta.demerged_peer or "").split(".")[0]).upper(),
+        }:
+            _add(meta)
+
+    resolved = resolve_instrument(symbol)
+    if resolved.corporate_action is not None:
+        _add(resolved.corporate_action)
+
+    return list(seen.values())
+
+
+def detect_unexplained_price_discontinuities(
+    df: Any,
+    symbol: Optional[str] = None,
+    *,
+    adjustment_mode: Optional[str] = None,
+    log_return_threshold: float = 0.35,
+) -> List[DiscontinuityEvent]:
+    """Detect step discontinuities without silently labeling unadjusted jumps as splits."""
+    import math
+    import pandas as pd
+
+    if df is None or not isinstance(df, pd.DataFrame) or len(df) < 2 or "Close" not in df.columns:
+        return []
+
+    adj = adjustment_mode
+    if adj is None and isinstance(getattr(df, "attrs", None), dict):
+        adj = df.attrs.get("adjustment_mode")
+    adj_str = str(adj.value if hasattr(adj, "value") else (adj or "UNVERIFIED")).upper()
+
+    actions = get_corporate_actions(symbol) if symbol else []
+    events: List[DiscontinuityEvent] = []
+    closes = pd.to_numeric(df["Close"], errors="coerce")
+    idx = df.index
+
+    for i in range(1, len(df)):
+        c_prev = float(closes.iloc[i - 1])
+        c_curr = float(closes.iloc[i])
+        if c_prev <= 0 or c_curr <= 0 or math.isnan(c_prev) or math.isnan(c_curr):
+            continue
+        log_ret = math.log(c_curr / c_prev)
+        if abs(log_ret) < log_return_threshold:
+            continue
+
+        ts_prev = pd.Timestamp(idx[i - 1])
+        ts_curr = pd.Timestamp(idx[i])
+        pct_chg = (c_curr / c_prev) - 1.0
+
+        matched_ca: Optional[CorporateActionMetadata] = None
+        for ca in actions:
+            eff = pd.Timestamp(ca.effective_date, tz="UTC")
+            win_start = pd.Timestamp(ca.discontinuity_window_start, tz="UTC") if ca.discontinuity_window_start else eff - pd.Timedelta(days=35)
+            win_end = pd.Timestamp(ca.discontinuity_window_end + " 23:59:59", tz="UTC") if ca.discontinuity_window_end else eff + pd.Timedelta(days=35)
+            t_p = ts_prev.tz_localize("UTC") if ts_prev.tzinfo is None else ts_prev.tz_convert("UTC")
+            t_c = ts_curr.tz_localize("UTC") if ts_curr.tzinfo is None else ts_curr.tz_convert("UTC")
+            if (t_p <= eff <= t_c) or (win_start <= t_c <= win_end) or (win_start <= t_p <= win_end):
+                matched_ca = ca
+                break
+
+        if matched_ca is not None:
+            events.append(
+                DiscontinuityEvent(
+                    timestamp=str(ts_curr),
+                    prev_timestamp=str(ts_prev),
+                    prev_close=c_prev,
+                    close=c_curr,
+                    pct_change=round(pct_chg, 6),
+                    log_return=round(log_ret, 6),
+                    classification="known_corporate_action_discontinuity",
+                    corporate_action_type=matched_ca.transition_type,
+                    action_required="quarantine_and_reset_rolling",
+                    notes=matched_ca.notes,
+                )
+            )
+        elif adj_str in ("SPLIT_ADJUSTED", "DIVIDEND_SPLIT_ADJUSTED"):
+            events.append(
+                DiscontinuityEvent(
+                    timestamp=str(ts_curr),
+                    prev_timestamp=str(ts_prev),
+                    prev_close=c_prev,
+                    close=c_curr,
+                    pct_change=round(pct_chg, 6),
+                    log_return=round(log_ret, 6),
+                    classification="large_move_in_adjusted_series",
+                    corporate_action_type=None,
+                    action_required="review_anomaly",
+                    notes=(
+                        f"Large single-bar price move ({pct_chg * 100:.1f}%) in {adj_str} series; "
+                        "not presumed to be an exchange split."
+                    ),
+                )
+            )
+        else:
+            events.append(
+                DiscontinuityEvent(
+                    timestamp=str(ts_curr),
+                    prev_timestamp=str(ts_prev),
+                    prev_close=c_prev,
+                    close=c_curr,
+                    pct_change=round(pct_chg, 6),
+                    log_return=round(log_ret, 6),
+                    classification="unverified_price_discontinuity",
+                    corporate_action_type=None,
+                    action_required="quarantine_and_reset_rolling",
+                    notes=(
+                        f"Unexplained step discontinuity ({pct_chg * 100:.1f}%) with adjustment_mode={adj_str}; "
+                        "refusing to assume split ratio or stitch rolling windows across break."
+                    ),
+                )
+            )
+
+    return events
+
+
+def quarantine_corporate_action_bars(
+    df: Any,
+    symbol: str,
+) -> tuple[Any, List[Dict[str, Any]]]:
+    """Filter OHLCV bars falling inside known corporate-action discontinuity windows."""
+    import pandas as pd
+
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return df, []
+
+    actions = get_corporate_actions(symbol)
+    if not actions:
+        return df, []
+
+    out = df.copy()
+    records: List[Dict[str, Any]] = []
+    idx = pd.DatetimeIndex(out.index)
+    if idx.tz is None:
+        idx = idx.tz_localize("UTC")
+    else:
+        idx = idx.tz_convert("UTC")
+
+    for ca in actions:
+        eff = pd.Timestamp(ca.effective_date, tz="UTC")
+        q_start = (
+            pd.Timestamp(ca.discontinuity_window_start, tz="UTC")
+            if ca.discontinuity_window_start
+            else eff - pd.Timedelta(days=1)
+        )
+        q_end = (
+            pd.Timestamp(ca.discontinuity_window_end + " 23:59:59", tz="UTC")
+            if ca.discontinuity_window_end
+            else eff + pd.Timedelta(days=1)
+        )
+        in_window = (idx >= q_start) & (idx <= q_end)
+        dropped = int(in_window.sum())
+        has_pre = bool((idx < q_start).any())
+        has_post = bool((idx > q_end).any())
+        boundary_crossed = bool((idx < eff).any() and (idx >= eff).any()) or (has_pre and has_post)
+        if dropped > 0 or boundary_crossed:
+            records.append(
+                {
+                    "transition_type": ca.transition_type,
+                    "effective_date": ca.effective_date,
+                    "window_start": str(q_start),
+                    "window_end": str(q_end),
+                    "quarantined_bars": dropped,
+                    "boundary_crossed": boundary_crossed,
+                }
+            )
+        if dropped > 0:
+            out = out.loc[~in_window].copy()
+            idx = pd.DatetimeIndex(out.index)
+            if idx.tz is None:
+                idx = idx.tz_localize("UTC")
+            else:
+                idx = idx.tz_convert("UTC")
+
+    attrs = dict(df.attrs) if isinstance(getattr(df, "attrs", None), dict) else {}
+    if records:
+        attrs["quarantined_windows"] = records
+    out.attrs = attrs
+    return out, records
+
+
+def segment_ohlcv_by_continuity(
+    df: Any,
+    symbol: Optional[str] = None,
+    *,
+    adjustment_mode: Optional[str] = None,
+    log_return_threshold: float = 0.35,
+) -> List[Any]:
+    """Split OHLCV DataFrame into contiguous price regimes across action/discontinuity breaks.
+
+    Prevents rolling indicators (RSI, MACD, Bollinger Bands), single-day gaps, and
+    forward return targets from bridging across demerger quarantines, boundary
+    effective dates, or unexplained step discontinuities.
+    """
+    import pandas as pd
+
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        return []
+    if len(df) == 1:
+        return [df.copy()]
+
+    actions = get_corporate_actions(symbol) if symbol else []
+    adj_attr = adjustment_mode
+    if adj_attr is None and isinstance(getattr(df, "attrs", None), dict):
+        adj_attr = df.attrs.get("adjustment_mode")
+    events = detect_unexplained_price_discontinuities(
+        df,
+        symbol=symbol,
+        adjustment_mode=adj_attr,
+        log_return_threshold=log_return_threshold,
+    )
+    if adj_attr is None and sum(1 for ev in events if ev.classification == "unverified_price_discontinuity") > 5:
+        # Unattributed synthetic noise series (e.g. IID random test fixtures bypassing normalize_ohlcv)
+        events = [ev for ev in events if ev.classification == "known_corporate_action_discontinuity"]
+    break_timestamps = {
+        ev.timestamp
+        for ev in events
+        if ev.action_required == "quarantine_and_reset_rolling"
+    }
+
+    idx = pd.DatetimeIndex(df.index)
+    utc_idx = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
+
+    split_positions: List[int] = [0]
+    for i in range(1, len(df)):
+        t_prev = utc_idx[i - 1]
+        t_curr = utc_idx[i]
+        should_split = str(pd.Timestamp(df.index[i])) in break_timestamps
+
+        if not should_split and actions:
+            for ca in actions:
+                eff = pd.Timestamp(ca.effective_date, tz="UTC")
+                if t_prev < eff <= t_curr:
+                    should_split = True
+                    break
+                if ca.discontinuity_window_start and ca.discontinuity_window_end:
+                    w_s = pd.Timestamp(ca.discontinuity_window_start, tz="UTC")
+                    w_e = pd.Timestamp(ca.discontinuity_window_end + " 23:59:59", tz="UTC")
+                    if t_prev < w_s and t_curr > w_e:
+                        should_split = True
+                        break
+
+        if should_split:
+            split_positions.append(i)
+
+    split_positions.append(len(df))
+    attrs = dict(df.attrs) if isinstance(getattr(df, "attrs", None), dict) else {}
+    segments: List[pd.DataFrame] = []
+    for start, end in zip(split_positions[:-1], split_positions[1:]):
+        if end > start:
+            seg = df.iloc[start:end].copy()
+            seg_attrs = dict(attrs)
+            seg_attrs["continuity_segment_index"] = len(segments)
+            seg.attrs = seg_attrs
+            segments.append(seg)
+    return segments

@@ -59,31 +59,15 @@ class FeatureEngineer:
     FEATURE_NAMES_V2 = FEATURE_NAMES_V1 + ["macd_signal_norm"]
     ACTIVE_FEATURE_VERSION = "v1"
 
-    async def build_features(
-        self,
-        symbol: str,
-        period: str = "2y",
-    ) -> Tuple[pd.DataFrame, pd.Series]:
-        """Build feature matrix and 5-day forward return target.
-
-        Returns:
-            (X, y) — feature DataFrame and target Series, both aligned by date.
-            Rows with NaN in target (last 5 days) are excluded.
-        """
-        history_result = await market_data.get_history(symbol, period=period, interval='1d')
-        if not history_result.available:
-            reason = history_result.reason or 'Data unavailable'
-            raise ValueError(f'Historical data unavailable for {symbol}: {reason}')
-        hist = history_result.data  # This is already a normalized DataFrame
-
-        fund_result = await market_data.get_fundamentals(symbol)
-        info = fund_result.data if fund_result.available else {}
-
-        if hist is None or hist.empty or len(hist) < 30:
-            raise ValueError(f"Insufficient data for {symbol}: need 30+ daily bars")
-
-        # No need to flatten — MarketDataProvider returns standardized columns
-        df = hist.copy()
+    @classmethod
+    def _compute_segment_features(
+        cls,
+        df_seg: pd.DataFrame,
+        *,
+        include_target: bool = False,
+    ) -> pd.DataFrame:
+        """Compute canonical price, technical, volume, fundamental-NaN, and calendar features on one contiguous segment."""
+        df = df_seg.copy()
 
         # ── Price features ──
         df["return_1d"] = df["Close"].pct_change(1)
@@ -93,32 +77,80 @@ class FeatureEngineer:
         df["gap"] = (df["Open"] - df["Close"].shift(1)) / df["Close"].shift(1).replace(0, np.nan)
 
         # ── Technical features ──
-        df["rsi_14"] = self._compute_rsi(df["Close"], 14)
-        df["macd_signal"] = self._compute_macd_signal(df["Close"])
-        df["bb_position"] = self._compute_bb_position(df["Close"], 20)
+        df["rsi_14"] = cls._compute_rsi(df["Close"], 14)
+        df["macd_signal"] = cls._compute_macd_signal(df["Close"])
+        df["bb_position"] = cls._compute_bb_position(df["Close"], 20)
+        df["macd_signal_norm"] = df["macd_signal"] / df["Close"].replace(0, np.nan)
 
         # ── Volume features ──
         vol_sma20 = df["Volume"].rolling(20).mean()
         df["volume_ratio_20d"] = df["Volume"] / vol_sma20.replace(0, np.nan)
         df["volume_trend_5d"] = df["Volume"].pct_change(5)
 
-        # ── Fundamental features ──
-        # IMPORTANT: Historical fundamentals are NOT available from current providers.
-        # Broadcasting today's P/E, P/B, or market cap across 2 years of historical rows
-        # is look-ahead leakage — the model sees future-state data during training.
-        # XGBoost handles NaN natively (splits learn to route missing values optimally),
-        # so NaN is both safe and honest.
-        pb = np.nan
+        # ── Fundamental features (no look-ahead broadcasting) ──
         df["pe_ratio"] = np.nan
-        df["pb_ratio"] = pb
+        df["pb_ratio"] = np.nan
         df["market_cap_log"] = np.nan
 
         # ── Calendar features ──
         df["day_of_week"] = df.index.dayofweek
         df["month"] = df.index.month
 
-        # ── Target: 5-day forward return ──
-        df["target_5d"] = df["Close"].pct_change(5).shift(-5)
+        if include_target:
+            df["target_5d"] = df["Close"].pct_change(5).shift(-5)
+
+        return df
+
+    async def build_features(
+        self,
+        symbol: str,
+        period: str = "2y",
+        information_cutoff: Any = None,
+    ) -> Tuple[pd.DataFrame, pd.Series]:
+        """Build feature matrix and 5-day forward return target.
+
+        Returns:
+            (X, y) — feature DataFrame and target Series, both aligned by date.
+            Rows with NaN in target (last 5 days) or across continuity breaks are excluded.
+        """
+        from app.core.instrument_resolver import segment_ohlcv_by_continuity
+        from app.core.pit import enforce_ohlcv_cutoff
+
+        if information_cutoff is not None:
+            try:
+                history_result = await market_data.get_history(
+                    symbol,
+                    period=period,
+                    interval='1d',
+                    information_cutoff=information_cutoff,
+                )
+            except TypeError:
+                history_result = await market_data.get_history(symbol, period=period, interval='1d')
+        else:
+            history_result = await market_data.get_history(symbol, period=period, interval='1d')
+
+        if not history_result.available:
+            reason = history_result.reason or 'Data unavailable'
+            raise ValueError(f'Historical data unavailable for {symbol}: {reason}')
+        hist = history_result.data  # This is already a normalized DataFrame
+
+        if information_cutoff is not None and hist is not None and not hist.empty:
+            hist = enforce_ohlcv_cutoff(hist, symbol, information_cutoff, interval="1d")
+
+        if hist is None or hist.empty or len(hist) < 30:
+            raise ValueError(f"Insufficient data for {symbol}: need 30+ daily bars")
+
+        # Compute rolling indicators and forward target per continuous segment so no
+        # calculation bridges across corporate actions, quarantined gaps, or unverified breaks.
+        segments = segment_ohlcv_by_continuity(hist, symbol=symbol)
+        computed_segments = [
+            self._compute_segment_features(seg, include_target=True)
+            for seg in segments
+            if not seg.empty
+        ]
+        if not computed_segments:
+            raise ValueError(f"No continuous OHLCV segments available for {symbol}")
+        df = pd.concat(computed_segments, axis=0).sort_index()
 
         # Select feature columns and drop NaN rows
         # Replace inf with NaN, THEN drop NaN rows.
@@ -139,7 +171,11 @@ class FeatureEngineer:
 
         return X, y
 
-    async def build_live_features(self, symbol: str) -> Dict[str, float]:
+    async def build_live_features(
+        self,
+        symbol: str,
+        information_cutoff: Any = None,
+    ) -> Dict[str, float]:
         """Build feature vector for the most recent trading day (for prediction).
 
         Returns a dict of feature_name -> value for model input.
@@ -147,41 +183,48 @@ class FeatureEngineer:
         - 1-year lookback (250+ bars) for train/serve indicator warm-up parity (M1.1)
         - Explicit abstention on missing/unwarmed technical indicators (M1.2)
         - Scale-invariant feature compatibility (M1.5)
+        - Continuity segmentation so rolling windows never cross corporate actions
         """
+        from app.core.instrument_resolver import segment_ohlcv_by_continuity
+        from app.core.pit import enforce_ohlcv_cutoff
+
         # M1.1: 1y lookback (~252 trading days) ensures parity with training indicator convergence
-        history_result = await market_data.get_history(symbol, period='1y', interval='1d')
+        if information_cutoff is not None:
+            try:
+                history_result = await market_data.get_history(
+                    symbol,
+                    period='1y',
+                    interval='1d',
+                    information_cutoff=information_cutoff,
+                )
+            except TypeError:
+                history_result = await market_data.get_history(symbol, period='1y', interval='1d')
+        else:
+            history_result = await market_data.get_history(symbol, period='1y', interval='1d')
+
         if not history_result.available:
             reason = history_result.reason or 'Data unavailable'
             raise ValueError(f'Historical data unavailable for {symbol}: {reason}')
         hist = history_result.data
 
-        if hist is None or hist.empty or len(hist) < 100:
-            raise ValueError(f"Insufficient recent data for {symbol}: need 100+ daily bars for indicator warm-up (found {len(hist) if hist is not None else 0})")
+        if information_cutoff is not None and hist is not None and not hist.empty:
+            hist = enforce_ohlcv_cutoff(hist, symbol, information_cutoff, interval="1d")
 
-        # No need to flatten — MarketDataProvider returns standardized columns
-        df = hist.copy()
+        if hist is None or hist.empty:
+            raise ValueError(f"Insufficient recent data for {symbol}: need 100+ daily bars for indicator warm-up (found 0)")
 
-        # Compute all features on history, take the last row
-        df["return_1d"] = df["Close"].pct_change(1)
-        df["return_5d"] = df["Close"].pct_change(5)
-        df["return_20d"] = df["Close"].pct_change(20)
-        df["volatility_20d"] = df["return_1d"].rolling(20).std()
-        df["gap"] = (df["Open"] - df["Close"].shift(1)) / df["Close"].shift(1).replace(0, np.nan)
-        df["rsi_14"] = self._compute_rsi(df["Close"], 14)
-        df["macd_signal"] = self._compute_macd_signal(df["Close"])
-        df["bb_position"] = self._compute_bb_position(df["Close"], 20)
-        df["macd_signal_norm"] = df["macd_signal"] / df["Close"].replace(0, np.nan)
+        segments = segment_ohlcv_by_continuity(hist, symbol=symbol)
+        if not segments:
+            raise ValueError(f"Insufficient recent data for {symbol}: need 100+ daily bars for indicator warm-up (no continuous segment)")
+        latest_seg = segments[-1]
 
-        vol_sma20 = df["Volume"].rolling(20).mean()
-        df["volume_ratio_20d"] = df["Volume"] / vol_sma20.replace(0, np.nan)
-        df["volume_trend_5d"] = df["Volume"].pct_change(5)
+        if len(latest_seg) < 100:
+            raise ValueError(
+                f"Insufficient recent data for {symbol}: need 100+ daily bars for indicator warm-up (found {len(latest_seg)} continuous)"
+            )
 
-        # ── Fundamental features — match training behavior ──
-        df["pe_ratio"] = np.nan
-        df["pb_ratio"] = np.nan
-        df["market_cap_log"] = np.nan
-        df["day_of_week"] = df.index.dayofweek
-        df["month"] = df.index.month
+        # Compute all features identically to historical segments, take the last row
+        df = self._compute_segment_features(latest_seg, include_target=False)
 
         last = df.iloc[-1]
         features = {}

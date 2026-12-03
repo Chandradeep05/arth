@@ -61,6 +61,7 @@ class Backtester:
         self,
         symbol: str,
         lookback_days: int = 90,
+        information_cutoff: Any = None,
     ) -> Dict[str, Any]:
         """Run walk-forward backtest over the last N days.
 
@@ -70,8 +71,15 @@ class Backtester:
         Returns accuracy metrics by confidence band.
         Uses per-symbol concurrency lock and 1-hour cache.
         """
+        from app.core.pit import parse_pit_timestamp
+
         sym = symbol.upper()
-        cache_key = f"{sym}_{lookback_days}"
+        cutoff_tag = (
+            parse_pit_timestamp(information_cutoff, require_tz=True).isoformat()
+            if information_cutoff is not None
+            else "live"
+        )
+        cache_key = f"{sym}_{lookback_days}_{cutoff_tag}"
         now = time.time()
 
         if cache_key in self._memory_cache:
@@ -79,10 +87,11 @@ class Backtester:
             if now < exp:
                 return dict(data)
 
-        disk_cached = self.get_cached_accuracy(symbol, lookback_days)
-        if disk_cached and not disk_cached.get("error"):
-            self._memory_cache[cache_key] = (disk_cached, now + 3600)
-            return disk_cached
+        if information_cutoff is None:
+            disk_cached = self.get_cached_accuracy(symbol, lookback_days)
+            if disk_cached and not disk_cached.get("error"):
+                self._memory_cache[cache_key] = (disk_cached, now + 3600)
+                return disk_cached
 
         try:
             lock = await _get_backtest_lock(sym)
@@ -96,7 +105,14 @@ class Backtester:
                 import xgboost as xgb
                 from sklearn.metrics import r2_score
 
-                X, y = await self._feature_engineer.build_features(symbol, period="2y")
+                try:
+                    X, y = await self._feature_engineer.build_features(
+                        symbol,
+                        period="2y",
+                        information_cutoff=information_cutoff,
+                    )
+                except TypeError:
+                    X, y = await self._feature_engineer.build_features(symbol, period="2y")
 
                 if len(X) < 100:
                     return {
@@ -202,8 +218,9 @@ class Backtester:
                     "generated_at": datetime.now(timezone.utc).isoformat(),
                 }
 
-                # Save to disk for historical tracking
-                self._save_result(symbol, result, lookback_days)
+                # Save to disk for historical tracking only on live un-cutoff runs
+                if information_cutoff is None:
+                    self._save_result(symbol, result, lookback_days)
                 self._memory_cache[cache_key] = (result, now + 3600)
 
                 return result

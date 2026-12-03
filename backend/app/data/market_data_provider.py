@@ -4,12 +4,10 @@ import asyncio
 import pandas as pd
 from datetime import datetime, timezone
 from enum import Enum
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Union
 from app.core.logging import get_logger
 from app.core.symbols import COMMON_INDIAN_SYMBOLS, is_indian_symbol, normalize_symbol
-
-from dataclasses import dataclass
 
 logger = get_logger(__name__)
 
@@ -212,47 +210,106 @@ def _calculate_fallback_market_cap(symbol: str, price: Optional[float]):
     return None
 
 
-def normalize_ohlcv(data: Any, source: str = "unknown", adjustment_mode: str = "UNVERIFIED") -> pd.DataFrame | None:
-    """
-    Takes raw data from ANY provider (DataFrame, dict, or list) and returns a standardized,
-    rigorously validated DataFrame with columns: Open, High, Low, Close, Volume, sorted
-    chronologically ascending by UTC DatetimeIndex.
+@dataclass
+class OHLCVNormalizationDiagnostics:
+    """Structured audit trail produced alongside normalize_ohlcv_with_diagnostics()."""
 
-    Enforces:
-    - Same validation pipeline for DataFrame, dict with 'bars', and list inputs
-    - Required fields: Open, High, Low, Close, Volume
-    - Numeric conversion and non-finite / NaN rejection
-    - Strictly positive prices (Open, High, Low, Close > 0)
-    - Non-negative volume (Volume >= 0)
-    - Physical OHLC consistency: High >= Low, High >= Open, High >= Close, Low <= Open, Low <= Close
-    - Timestamp validity and deduplication
-    - Chronological ascending ordering
-    - Source and adjustment_mode metadata tracking in df.attrs
-    """
+    source: str
+    adjustment_mode: str
+    input_type: str = "unknown"
+    input_rows: int = 0
+    valid_rows: int = 0
+    dropped_rows: int = 0
+    missing_columns: List[str] = field(default_factory=list)
+    invalid_timestamps: int = 0
+    duplicate_timestamps: int = 0
+    out_of_order_rows: int = 0
+    non_numeric_or_null_rows: int = 0
+    non_finite_rows: int = 0
+    non_positive_price_rows: int = 0
+    negative_volume_rows: int = 0
+    ohlc_consistency_violations: int = 0
+    was_sorted: bool = False
+    was_deduplicated: bool = False
+    rejected_samples: List[Dict[str, Any]] = field(default_factory=list)
+    rejection_reasons: Dict[str, int] = field(default_factory=dict)
+    notes: List[str] = field(default_factory=list)
+
+    def record_rejection(self, reason: str, count: int = 1, samples: Optional[List[Dict[str, Any]]] = None) -> None:
+        if count <= 0:
+            return
+        self.rejection_reasons[reason] = self.rejection_reasons.get(reason, 0) + int(count)
+        if samples and len(self.rejected_samples) < 50:
+            room = 50 - len(self.rejected_samples)
+            self.rejected_samples.extend(samples[:room])
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "source": self.source,
+            "adjustment_mode": self.adjustment_mode,
+            "input_type": self.input_type,
+            "input_rows": self.input_rows,
+            "valid_rows": self.valid_rows,
+            "dropped_rows": self.dropped_rows,
+            "missing_columns": list(self.missing_columns),
+            "invalid_timestamps": self.invalid_timestamps,
+            "duplicate_timestamps": self.duplicate_timestamps,
+            "out_of_order_rows": self.out_of_order_rows,
+            "non_numeric_or_null_rows": self.non_numeric_or_null_rows,
+            "non_finite_rows": self.non_finite_rows,
+            "non_positive_price_rows": self.non_positive_price_rows,
+            "negative_volume_rows": self.negative_volume_rows,
+            "ohlc_consistency_violations": self.ohlc_consistency_violations,
+            "was_sorted": self.was_sorted,
+            "was_deduplicated": self.was_deduplicated,
+            "rejected_samples": list(self.rejected_samples),
+            "rejection_reasons": dict(self.rejection_reasons),
+            "notes": list(self.notes),
+        }
+
+
+def normalize_ohlcv_with_diagnostics(
+    data: Any,
+    source: str = "unknown",
+    adjustment_mode: str = "UNVERIFIED",
+) -> tuple[pd.DataFrame | None, OHLCVNormalizationDiagnostics]:
+    """Normalize raw OHLCV data into a canonical DataFrame and capture full anomaly diagnostics."""
+    adj_val = adjustment_mode.value if isinstance(adjustment_mode, AdjustmentMode) else str(adjustment_mode)
+    diag = OHLCVNormalizationDiagnostics(
+        source=source,
+        adjustment_mode=adj_val,
+        input_type=type(data).__name__ if data is not None else "NoneType",
+    )
     if data is None:
-        return None
+        diag.notes.append("Input payload is None")
+        return None, diag
 
     try:
         if isinstance(data, pd.DataFrame):
             if data.empty:
-                return None
+                diag.notes.append("Input DataFrame is empty")
+                return None, diag
             df = data.copy()
         elif isinstance(data, dict) and 'bars' in data:
             bars = data['bars']
             if not bars:
-                return None
+                diag.notes.append("Input dict['bars'] is empty")
+                return None, diag
             df = pd.DataFrame(bars)
         elif isinstance(data, list):
             if not data:
-                return None
+                diag.notes.append("Input list is empty")
+                return None, diag
             df = pd.DataFrame(data)
         else:
-            return None
+            diag.notes.append(f"Unsupported input container type: {type(data).__name__}")
+            return None, diag
+
+        diag.input_rows = int(len(df))
 
         # Reset index if already a DatetimeIndex so column mapper can inspect it
         if isinstance(df.index, pd.DatetimeIndex):
             df = df.reset_index()
-            # If the reset column is named 'index', rename to 'Datetime'
             if 'index' in df.columns and 'Datetime' not in df.columns:
                 df = df.rename(columns={'index': 'Datetime'})
 
@@ -287,20 +344,32 @@ def normalize_ohlcv(data: Any, source: str = "unknown", adjustment_mode: str = "
         df = df.loc[:, ~df.columns.duplicated()]
 
         required = ['Open', 'High', 'Low', 'Close', 'Volume']
-        if not all(col in df.columns for col in required):
-            return None
+        missing_cols = [col for col in required if col not in df.columns]
+        if missing_cols:
+            diag.missing_columns = missing_cols
+            diag.dropped_rows = diag.input_rows
+            diag.record_rejection("missing_columns", diag.input_rows)
+            diag.notes.append(f"Missing required columns: {missing_cols}")
+            return None, diag
 
-        # Mandatory Datetime requirement: fail closed if no valid timestamp column is present
         if 'Datetime' not in df.columns:
-            return None
+            diag.missing_columns = ['Datetime']
+            diag.dropped_rows = diag.input_rows
+            diag.record_rejection("missing_datetime_column", diag.input_rows)
+            diag.notes.append("Missing required Datetime column")
+            return None, diag
 
-        dt_series = df['Datetime']
+        raw_dt_series = df['Datetime'].copy()
+        dt_series = raw_dt_series
         if isinstance(dt_series, pd.DataFrame):
             dt_series = dt_series.iloc[:, 0]
         import numpy as np
         valid_dt = dt_series.dropna()
         if valid_dt.empty:
-            return None
+            diag.invalid_timestamps = diag.input_rows
+            diag.dropped_rows = diag.input_rows
+            diag.record_rejection("invalid_timestamp", diag.input_rows)
+            return None, diag
         sample = valid_dt.iloc[0]
         if isinstance(sample, (int, float, np.integer, np.floating)):
             unit = 'ms' if sample > 1e11 else 's'
@@ -308,41 +377,83 @@ def normalize_ohlcv(data: Any, source: str = "unknown", adjustment_mode: str = "
         else:
             df['Datetime'] = pd.to_datetime(dt_series, utc=True, errors='coerce')
 
-        # Drop rows where Datetime conversion failed
-        df = df.dropna(subset=['Datetime'])
+        bad_dt_mask = df['Datetime'].isna()
+        if bad_dt_mask.any():
+            cnt = int(bad_dt_mask.sum())
+            diag.invalid_timestamps += cnt
+            samples = [
+                {"row": str(idx), "raw_datetime": str(raw_dt_series.loc[idx]), "reason": "invalid_timestamp"}
+                for idx in df.index[bad_dt_mask][:20]
+            ]
+            diag.record_rejection("invalid_timestamp", cnt, samples)
+            df = df.loc[~bad_dt_mask]
         if df.empty:
-            return None
+            diag.dropped_rows = diag.input_rows
+            return None, diag
         df = df.set_index('Datetime')
 
         if not isinstance(df.index, pd.DatetimeIndex):
-            return None
+            diag.notes.append("Converted index is not a DatetimeIndex")
+            diag.dropped_rows = diag.input_rows
+            return None, diag
 
-        # Select only required columns
-        df = df[required]
-
-        # Numeric conversions and non-finite rejection
+        df = df[required].copy()
         for col in required:
             df[col] = pd.to_numeric(df[col], errors='coerce')
 
-        # Drop rows with NaN or infinite values
-        df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=required)
-        if df.empty:
-            return None
+        is_inf_mask = np.isinf(df[required]).any(axis=1)
+        if is_inf_mask.any():
+            cnt = int(is_inf_mask.sum())
+            diag.non_finite_rows += cnt
+            samples = [
+                {"timestamp": str(ts), "reason": "non_finite"}
+                for ts in df.index[is_inf_mask][:20]
+            ]
+            diag.record_rejection("non_finite", cnt, samples)
 
-        # Price positivity and volume non-negativity filter
-        valid_pos = (
-            (df['Open'] > 0) &
-            (df['High'] > 0) &
-            (df['Low'] > 0) &
-            (df['Close'] > 0) &
-            (df['Volume'] >= 0)
+        df_no_inf = df.replace([np.inf, -np.inf], np.nan)
+        is_null_only = df_no_inf[required].isna().any(axis=1) & ~is_inf_mask
+        if is_null_only.any():
+            cnt = int(is_null_only.sum())
+            diag.non_numeric_or_null_rows += cnt
+            samples = [
+                {"timestamp": str(ts), "reason": "non_numeric_or_null"}
+                for ts in df.index[is_null_only][:20]
+            ]
+            diag.record_rejection("non_numeric_or_null", cnt, samples)
+
+        df = df_no_inf.dropna(subset=required)
+        if df.empty:
+            diag.dropped_rows = diag.input_rows
+            return None, diag
+
+        non_pos_price_mask = (
+            (df['Open'] <= 0) | (df['High'] <= 0) | (df['Low'] <= 0) | (df['Close'] <= 0)
         )
-        df = df[valid_pos]
-        if df.empty:
-            return None
+        if non_pos_price_mask.any():
+            cnt = int(non_pos_price_mask.sum())
+            diag.non_positive_price_rows += cnt
+            samples = [
+                {"timestamp": str(ts), "reason": "non_positive_price"}
+                for ts in df.index[non_pos_price_mask][:20]
+            ]
+            diag.record_rejection("non_positive_price", cnt, samples)
 
-        # Physical OHLC consistency filter: High is greatest, Low is smallest
-        # Allow tiny floating tolerance (1e-6) for rounding
+        neg_vol_mask = df['Volume'] < 0
+        if neg_vol_mask.any():
+            cnt = int(neg_vol_mask.sum())
+            diag.negative_volume_rows += cnt
+            samples = [
+                {"timestamp": str(ts), "reason": "negative_volume"}
+                for ts in df.index[neg_vol_mask][:20]
+            ]
+            diag.record_rejection("negative_volume", cnt, samples)
+
+        df = df[~(non_pos_price_mask | neg_vol_mask)]
+        if df.empty:
+            diag.dropped_rows = diag.input_rows
+            return None, diag
+
         valid_ohlc = (
             (df['High'] >= df['Low'] - 1e-6) &
             (df['High'] >= df['Open'] - 1e-6) &
@@ -350,23 +461,84 @@ def normalize_ohlcv(data: Any, source: str = "unknown", adjustment_mode: str = "
             (df['Low'] <= df['Open'] + 1e-6) &
             (df['Low'] <= df['Close'] + 1e-6)
         )
-        df = df[valid_ohlc]
+        bad_ohlc_mask = ~valid_ohlc
+        if bad_ohlc_mask.any():
+            cnt = int(bad_ohlc_mask.sum())
+            diag.ohlc_consistency_violations += cnt
+            samples = [
+                {
+                    "timestamp": str(ts),
+                    "open": float(df.loc[ts, "Open"].iloc[0] if isinstance(df.loc[ts, "Open"], pd.Series) else df.loc[ts, "Open"]),
+                    "high": float(df.loc[ts, "High"].iloc[0] if isinstance(df.loc[ts, "High"], pd.Series) else df.loc[ts, "High"]),
+                    "low": float(df.loc[ts, "Low"].iloc[0] if isinstance(df.loc[ts, "Low"], pd.Series) else df.loc[ts, "Low"]),
+                    "close": float(df.loc[ts, "Close"].iloc[0] if isinstance(df.loc[ts, "Close"], pd.Series) else df.loc[ts, "Close"]),
+                    "reason": "ohlc_consistency_violation",
+                }
+                for ts in df.index[bad_ohlc_mask][:20]
+            ]
+            diag.record_rejection("ohlc_consistency_violation", cnt, samples)
+            df = df[valid_ohlc]
         if df.empty:
-            return None
+            diag.dropped_rows = diag.input_rows
+            return None, diag
 
-        # Deduplicate timestamps, keeping last
-        df = df[~df.index.duplicated(keep='last')]
+        if len(df) > 1 and not df.index.is_monotonic_increasing:
+            diffs = df.index.to_series().diff()
+            out_order = int((diffs < pd.Timedelta(0)).sum())
+            diag.out_of_order_rows = max(1, out_order)
+            diag.was_sorted = True
+
+        dup_mask = df.index.duplicated(keep='last')
+        if dup_mask.any():
+            cnt = int(dup_mask.sum())
+            diag.duplicate_timestamps = cnt
+            diag.was_deduplicated = True
+            samples = [
+                {"timestamp": str(ts), "reason": "duplicate_timestamp"}
+                for ts in df.index[dup_mask][:20]
+            ]
+            diag.record_rejection("duplicate_timestamp", cnt, samples)
+            df = df[~dup_mask]
+
         df = df.sort_index(ascending=True)
 
-        # Record audit metadata in DataFrame attributes
-        adj_val = adjustment_mode.value if isinstance(adjustment_mode, AdjustmentMode) else str(adjustment_mode)
+        diag.valid_rows = int(len(df))
+        diag.dropped_rows = max(0, diag.input_rows - diag.valid_rows)
+
+        if diag.dropped_rows > 0 or diag.was_sorted:
+            logger.warning(
+                "ohlcv_normalization_anomalies",
+                source=source,
+                input_rows=diag.input_rows,
+                valid_rows=diag.valid_rows,
+                dropped_rows=diag.dropped_rows,
+                rejection_reasons=diag.rejection_reasons,
+                was_sorted=diag.was_sorted,
+            )
+
         df.attrs['source'] = source
         df.attrs['adjustment_mode'] = adj_val
+        df.attrs['normalization_diagnostics'] = diag.to_dict()
 
-        return df
+        return df, diag
     except Exception as e:
+        diag.notes.append(f"Normalization exception: {e}")
+        diag.dropped_rows = max(0, diag.input_rows - diag.valid_rows)
         logger.error("ohlcv_normalization_failed", source=source, error=str(e))
-        return None
+        return None, diag
+
+
+def normalize_ohlcv(data: Any, source: str = "unknown", adjustment_mode: str = "UNVERIFIED") -> pd.DataFrame | None:
+    """
+    Takes raw data from ANY provider (DataFrame, dict, or list) and returns a standardized,
+    rigorously validated DataFrame with columns: Open, High, Low, Close, Volume, sorted
+    chronologically ascending by UTC DatetimeIndex.
+
+    Delegates to ``normalize_ohlcv_with_diagnostics()`` so diagnostic counters and
+    legacy return behavior share a single validation pipeline.
+    """
+    df, _diag = normalize_ohlcv_with_diagnostics(data, source=source, adjustment_mode=adjustment_mode)
+    return df
 
 
 class MarketDataProvider:
@@ -588,10 +760,19 @@ class MarketDataProvider:
         primary = chain[0] if chain else None
         return primary, self.adjustment_mode_for_provider(primary, interval)
 
-    async def get_history(self, symbol: str, period: str = '1y', interval: str = '1d') -> DataResult:
+    async def get_history(
+        self,
+        symbol: str,
+        period: str = '1y',
+        interval: str = '1d',
+        information_cutoff: Any = None,
+    ) -> DataResult:
         symbol = self._normalize_symbol(symbol)
-        from app.core.instrument_resolver import resolve_instrument
-        res = resolve_instrument(symbol)
+        from app.core.instrument_resolver import (
+            detect_unexplained_price_discontinuities,
+            quarantine_corporate_action_bars,
+        )
+        from app.core.pit import enforce_ohlcv_cutoff
 
         chain = self._get_chain(symbol, "history")
         for provider in chain:
@@ -607,34 +788,71 @@ class MarketDataProvider:
                     data = None
 
                 adj_mode = self.adjustment_mode_for_provider(provider, interval, data=data)
-                df = normalize_ohlcv(data, source=provider, adjustment_mode=adj_mode)
+                df, diag = normalize_ohlcv_with_diagnostics(data, source=provider, adjustment_mode=adj_mode)
                 if df is not None and not df.empty:
-                    # Enforce corporate action discontinuity filtering (e.g. Tata Motors demerger quarantine)
-                    if res and res.corporate_action and res.corporate_action.discontinuity_window_start and res.corporate_action.discontinuity_window_end:
-                        q_start = pd.Timestamp(res.corporate_action.discontinuity_window_start, tz="UTC")
-                        q_end = pd.Timestamp(res.corporate_action.discontinuity_window_end + " 23:59:59", tz="UTC")
-                        in_window = (df.index >= q_start) & (df.index <= q_end)
-                        if in_window.any():
+                    # Enforce point-in-time cutoff before downstream discontinuity/quarantine checks
+                    if information_cutoff is not None:
+                        df = enforce_ohlcv_cutoff(df, symbol, information_cutoff, interval=interval)
+                        if df.empty:
+                            continue
+
+                    # Enforce corporate action discontinuity quarantine (e.g. Tata Motors demerger)
+                    df, q_records = quarantine_corporate_action_bars(df, symbol)
+                    for rec in q_records:
+                        if rec.get("quarantined_bars", 0) > 0:
                             logger.info(
                                 "demerger_quarantine_filtered",
                                 symbol=symbol,
-                                quarantined_bars=int(in_window.sum()),
-                                start=str(q_start),
-                                end=str(q_end),
+                                quarantined_bars=rec["quarantined_bars"],
+                                start=rec["window_start"],
+                                end=rec["window_end"],
                             )
-                            df = df[~in_window]
-                            if df.empty:
-                                continue
+                    if df.empty:
+                        continue
 
-                    return DataResult(df, DataStatus.SUCCESS, provider, adjustment_mode=adj_mode)
+                    discontinuities = detect_unexplained_price_discontinuities(
+                        df,
+                        symbol=symbol,
+                        adjustment_mode=adj_mode,
+                    )
+                    if discontinuities:
+                        df.attrs["discontinuities"] = [
+                            {
+                                "timestamp": d.timestamp,
+                                "prev_timestamp": d.prev_timestamp,
+                                "pct_change": d.pct_change,
+                                "classification": d.classification,
+                                "action_required": d.action_required,
+                            }
+                            for d in discontinuities
+                        ]
+
+                    return DataResult(
+                        df,
+                        DataStatus.SUCCESS,
+                        provider,
+                        adjustment_mode=adj_mode,
+                        diagnostics=diag,
+                    )
             except Exception as e:
                 logger.warning("history_provider_failed", provider=provider, symbol=symbol, error=str(e))
 
         return DataResult(None, DataStatus.UNAVAILABLE_PROVIDER, chain[0] if chain else None, "No history available")
 
-    async def get_ohlcv(self, symbol: str, period: str = '1y', interval: str = '1d') -> DataResult:
+    async def get_ohlcv(
+        self,
+        symbol: str,
+        period: str = '1y',
+        interval: str = '1d',
+        information_cutoff: Any = None,
+    ) -> DataResult:
         """Alias for get_history to match adapter interface conventions."""
-        return await self.get_history(symbol, period=period, interval=interval)
+        return await self.get_history(
+            symbol,
+            period=period,
+            interval=interval,
+            information_cutoff=information_cutoff,
+        )
 
     async def get_company_info(self, symbol: str) -> DataResult:
         symbol = self._normalize_symbol(symbol)
@@ -698,7 +916,13 @@ class MarketDataProvider:
 
         return DataResult(None, DataStatus.UNAVAILABLE_PROVIDER, chain[0] if chain else None, "No company info available")
 
-    async def get_fundamentals(self, symbol: str) -> DataResult:
+    async def get_fundamentals(
+        self,
+        symbol: str,
+        information_cutoff: Any = None,
+    ) -> DataResult:
+        from app.core.pit import enforce_fundamentals_cutoff
+
         symbol = self._normalize_symbol(symbol)
         chain = self._get_chain(symbol, "fundamentals")
         for provider in chain:
@@ -720,26 +944,48 @@ class MarketDataProvider:
                     data = None
 
                 if data:
+                    if information_cutoff is not None:
+                        filtered_data, pit_diag = enforce_fundamentals_cutoff(data, information_cutoff)
+                        if not filtered_data:
+                            return DataResult(
+                                None,
+                                DataStatus.EMPTY_DATA,
+                                provider,
+                                "Fundamentals withheld under point-in-time cutoff",
+                                diagnostics=pit_diag,
+                            )
+                        return DataResult(filtered_data, DataStatus.SUCCESS, provider, diagnostics=pit_diag)
                     return DataResult(data, DataStatus.SUCCESS, provider)
             except Exception as e:
                 logger.warning("fundamentals_failed", provider=provider, symbol=symbol, error=str(e))
 
         return DataResult(None, DataStatus.UNAVAILABLE_PROVIDER, chain[0] if chain else None, "No fundamentals available")
 
-    async def get_news(self, symbol: str, count: int = 15) -> DataResult:
+    async def get_news(
+        self,
+        symbol: str,
+        count: int = 15,
+        information_cutoff: Any = None,
+    ) -> DataResult:
+        from app.core.pit import enforce_news_cutoff
+
         symbol = self._normalize_symbol(symbol)
         chain = self._get_chain(symbol, "news")
         for provider in chain:
             try:
                 if provider == "finnhub":
                     articles = await self._finnhub.get_news(symbol, count)
-                    if articles:
-                        return DataResult(articles, DataStatus.SUCCESS, provider)
                 elif provider == "upstox":
                     upstox = self._get_upstox()
                     articles = await upstox.get_news(symbol, count) if upstox else None
-                    if articles:
-                        return DataResult(articles, DataStatus.SUCCESS, provider)
+                else:
+                    articles = None
+
+                if articles:
+                    if information_cutoff is not None:
+                        kept, pit_stats = enforce_news_cutoff(articles, information_cutoff)
+                        return DataResult(kept, DataStatus.SUCCESS, provider, diagnostics=pit_stats)
+                    return DataResult(articles, DataStatus.SUCCESS, provider)
             except Exception as e:
                 logger.warning("news_provider_failed", provider=provider, symbol=symbol, error=str(e))
 
