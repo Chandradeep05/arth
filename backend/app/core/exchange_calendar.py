@@ -51,18 +51,36 @@ class ExchangeCalendar:
         self.tz_et = TZ_ET
 
     def _resolve_exchange(self, exchange_or_symbol: str) -> str:
-        """Resolve exchange identifier to 'NSE' or 'NYSE'."""
+        """Resolve exchange identifier to 'NSE', 'NYSE', 'CRYPTO', or reject unknown."""
         if not exchange_or_symbol:
             return "NYSE"
         s = exchange_or_symbol.strip().upper()
-        if is_indian_symbol(s) or s in ("NSE", "BSE", "INDIA"):
+        if is_indian_symbol(s) or s in ("NSE", "BSE", "INDIA", "IN"):
             return "NSE"
-        return "NYSE"
+        if s in ("CRYPTO", "BTC", "ETH", "SOL", "BTC-USD", "ETH-USD", "SOL-USD") or s.endswith("-USD"):
+            return "CRYPTO"
+        from app.core.instrument_resolver import resolve_instrument, Market, AssetClass, US_INDEX_SET
+        if s in ("NYSE", "NASDAQ", "AMEX", "US", "USA") or s in US_INDEX_SET:
+            return "NYSE"
+        res = resolve_instrument(s)
+        if res.market == Market.IN:
+            return "NSE"
+        if res.market == Market.CRYPTO or res.asset_class == AssetClass.CRYPTO:
+            return "CRYPTO"
+        if res.market == Market.US:
+            return "NYSE"
+        raise ValueError(f"Unknown or unsupported exchange/market identifier: '{exchange_or_symbol}'")
 
     def _to_date(self, dt: Union[date, datetime, str], exchange: str = "NSE") -> date:
         """Coerce date, datetime, or ISO string to exchange-local calendar date."""
         if isinstance(dt, datetime):
-            tz = self.tz_ist if self._resolve_exchange(exchange) == "NSE" else self.tz_et
+            ex = self._resolve_exchange(exchange)
+            if ex == "NSE":
+                tz = self.tz_ist
+            elif ex == "CRYPTO":
+                tz = timezone.utc
+            else:
+                tz = self.tz_et
             if dt.tzinfo is None:
                 # If naive, assume UTC and convert to local exchange timezone
                 dt = dt.replace(tzinfo=timezone.utc)
@@ -76,6 +94,8 @@ class ExchangeCalendar:
     def check_coverage(self, d: date, exchange: str = "NSE", fail_closed: bool = True) -> bool:
         """Verify whether date falls within the supported calendar coverage window."""
         ex = self._resolve_exchange(exchange)
+        if ex == "CRYPTO":
+            return True
         start = NSE_COVERAGE_START if ex == "NSE" else NYSE_COVERAGE_START
         end = NSE_COVERAGE_END if ex == "NSE" else NYSE_COVERAGE_END
 
@@ -110,6 +130,9 @@ class ExchangeCalendar:
         """
         d = self._to_date(dt, exchange=exchange)
         ex = self._resolve_exchange(exchange)
+
+        if ex == "CRYPTO":
+            return True
 
         # Check coverage
         if fail_closed:
@@ -220,12 +243,29 @@ class ExchangeCalendar:
         self,
         dt: Union[date, datetime, str],
         exchange: str = "NSE",
+        validate_trading_day: bool = True,
     ) -> Tuple[datetime, datetime]:
         """
         Return the session open and close datetime objects localized to the exchange timezone.
+
+        Args:
+            dt: Date, datetime, or ISO string to inspect
+            exchange: Market or symbol identifier ('NSE', 'NYSE', 'CRYPTO', etc.)
+            validate_trading_day: If True, raises ValueError if the date is not an active trading day.
         """
         d = self._to_date(dt, exchange=exchange)
         ex = self._resolve_exchange(exchange)
+
+        if validate_trading_day and not self.is_trading_day(d, exchange=ex):
+            raise ValueError(
+                f"Date {d.isoformat()} is not an active trading session for {ex} (weekend or market holiday)."
+            )
+
+        if ex == "CRYPTO":
+            tz = timezone.utc
+            open_dt = datetime.combine(d, time(0, 0), tzinfo=tz)
+            close_dt = datetime.combine(d, time(23, 59, 59), tzinfo=tz)
+            return open_dt, close_dt
 
         if ex == "NSE":
             tz = self.tz_ist

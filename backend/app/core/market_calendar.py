@@ -165,6 +165,11 @@ def get_market_state(
     """
     now_utc = dt or datetime.now(timezone.utc)
     sym = (market_or_symbol or "us").upper()
+
+    # Crypto 24/7 markets
+    if sym in ("CRYPTO", "BTC", "ETH", "SOL", "BTC-USD", "ETH-USD", "SOL-USD") or sym.endswith("-USD"):
+        return "open", "24/7 Crypto Market"
+
     is_indian = is_indian_symbol(sym)
 
     if is_indian:
@@ -199,6 +204,12 @@ def get_market_state(
         return "closed", "After Hours"
 
     # US Market (NYSE / NASDAQ)
+    if sym not in ("US", "NYSE", "NASDAQ", "AMEX"):
+        from app.core.instrument_resolver import resolve_instrument, Market
+        res = resolve_instrument(sym)
+        if res.market == Market.UNKNOWN:
+            return "closed", f"Unknown market or exchange for '{sym}'"
+
     now_local = now_utc.astimezone(TZ_ET)
     weekday = now_local.weekday()
     d_tuple = (now_local.year, now_local.month, now_local.day)
