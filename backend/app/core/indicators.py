@@ -405,14 +405,18 @@ def compute_atr(
     c = close.to_numpy(dtype=np.float64)
 
     tr = np.full(n, np.nan, dtype=np.float64)
-    tr[0] = h[0] - l[0]
+    if not (np.isnan(h[0]) or np.isnan(l[0])):
+        tr[0] = h[0] - l[0]
 
     for i in range(1, n):
         prev_c = c[i - 1]
         hl = h[i] - l[i]
         hc = abs(h[i] - prev_c)
         lc = abs(l[i] - prev_c)
-        tr[i] = max(hl, hc, lc)
+        if np.isnan(hl) or np.isnan(hc) or np.isnan(lc):
+            tr[i] = np.nan
+        else:
+            tr[i] = max(hl, hc, lc)
 
     tr_series = pd.Series(tr, index=close.index)
     atr = wilder_rma(tr_series, period)
