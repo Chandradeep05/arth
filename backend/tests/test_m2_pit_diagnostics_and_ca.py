@@ -870,3 +870,94 @@ async def test_feature_engineer_resets_rolling_across_quarantined_and_broken_seg
     with patch("app.engines.prediction.feature_engineering.market_data.get_history", AsyncMock(return_value=DataResult(short_post, DataStatus.SUCCESS, "nse", adjustment_mode="RAW_EXCHANGE"))):
         with pytest.raises(ValueError, match="100\\+ daily bars.*continuous"):
             await fe.build_live_features("TMPV.NS")
+
+
+def test_continuity_no_bypass_above_five_breaks_and_handles_split_adjusted_demerger_and_bonus():
+    # 1. >5 discontinuities on unattributed DataFrame (adjustment_mode=None) must NOT bypass segmentation
+    df_multi = _make_clean_df("2024-01-02", 140, base_price=1000.0)
+    assert "adjustment_mode" not in df_multi.attrs
+    for cut in (20, 40, 60, 80, 100, 120):
+        for col in ("Open", "High", "Low", "Close"):
+            df_multi.iloc[cut:, df_multi.columns.get_loc(col)] *= 0.5
+    segs_multi = segment_ohlcv_by_continuity(df_multi, symbol="NOATTR.NS")
+    assert len(segs_multi) == 7
+
+    # 2. -60% unadjusted demerger inside SPLIT_ADJUSTED series splits segments (does not leave as review-only)
+    df_split_demerger = _make_clean_df("2025-01-01", 120, base_price=1000.0)
+    for col in ("Open", "High", "Low", "Close"):
+        df_split_demerger.iloc[90:, df_split_demerger.columns.get_loc(col)] *= 0.40
+    df_split_demerger.attrs["adjustment_mode"] = AdjustmentMode.SPLIT_ADJUSTED.value
+    ev_dem = detect_unexplained_price_discontinuities(df_split_demerger, symbol="DEMERG.NS")
+    assert len(ev_dem) == 1
+    assert ev_dem[0].classification == "unadjusted_corporate_action_in_adjusted_series"
+    assert ev_dem[0].action_required == "quarantine_and_reset_rolling"
+    assert len(segment_ohlcv_by_continuity(df_split_demerger, symbol="DEMERG.NS")) == 2
+
+    # 3. 1:4 bonus (-20% persistent structural step) detected & split cleanly
+    df_bonus = _make_clean_df("2025-01-01", 120, base_price=500.0)
+    for col in ("Open", "High", "Low", "Close"):
+        df_bonus.iloc[80:, df_bonus.columns.get_loc(col)] *= 0.80
+    df_bonus.attrs["adjustment_mode"] = AdjustmentMode.RAW_EXCHANGE.value
+    ev_bonus = detect_unexplained_price_discontinuities(df_bonus, symbol="BONUS.NS")
+    assert len(ev_bonus) == 1
+    assert ev_bonus[0].classification == "suspected_corporate_action_discontinuity"
+    assert ev_bonus[0].action_required == "quarantine_and_reset_rolling"
+    segs_bonus = segment_ohlcv_by_continuity(df_bonus, symbol="BONUS.NS")
+    assert len(segs_bonus) == 2 and len(segs_bonus[0]) == 80 and len(segs_bonus[1]) == 40
+
+    # 4. Transient/noisy -18% shock that reverts in a volatile regime does NOT falsely fracture continuity
+    df_volatile = _make_clean_df("2025-01-01", 60, base_price=100.0)
+    rng = np.random.default_rng(7)
+    prices = [100.0]
+    for idx_i in range(1, 60):
+        step = -0.18 if idx_i == 30 else (0.18 if idx_i == 31 else float(rng.normal(0.0, 0.045)))
+        prices.append(max(10.0, prices[-1] * (1.0 + step)))
+    df_volatile["Close"] = prices
+    df_volatile["Open"] = [prices[0]] + prices[:-1]
+    df_volatile["High"] = df_volatile[["Open", "Close"]].max(axis=1) * 1.02
+    df_volatile["Low"] = df_volatile[["Open", "Close"]].min(axis=1) * 0.98
+    df_volatile.attrs["adjustment_mode"] = AdjustmentMode.RAW_EXCHANGE.value
+    ev_vol = detect_unexplained_price_discontinuities(df_volatile, symbol="VOL.NS")
+    assert ev_vol == []
+    assert len(segment_ohlcv_by_continuity(df_volatile, symbol="VOL.NS")) == 1
+
+
+@pytest.mark.asyncio
+async def test_quarantine_subsecond_end_of_window_and_feature_engineer_sync_order():
+    # Sub-second timestamp on final quarantine date (2025-11-30T23:59:59.500000Z) must be excluded
+    subsec_df = pd.DataFrame(
+        {
+            "Open": [700.0, 700.0, 400.0],
+            "High": [705.0, 705.0, 405.0],
+            "Low": [695.0, 695.0, 395.0],
+            "Close": [702.0, 702.0, 402.0],
+            "Volume": [10000.0, 10000.0, 10000.0],
+        },
+        index=pd.DatetimeIndex(
+            [
+                "2025-08-29T10:00:00Z",
+                "2025-11-30T23:59:59.500000Z",
+                "2025-12-01T10:00:00Z",
+            ],
+            tz="UTC",
+        ),
+    )
+    filtered, q_recs = quarantine_corporate_action_bars(subsec_df, "TMPV.NS")
+    assert q_recs[0]["quarantined_bars"] == 1
+    assert len(filtered) == 2
+
+    # FeatureEngineer defends against raw un-quarantined pre+in-window+post DataResult and syncs attr before split
+    pre = _make_clean_df("2025-03-03", 130, base_price=700.0)
+    pre = pre[pre.index < pd.Timestamp("2025-09-01", tz="UTC")]
+    mid = _make_clean_df("2025-09-15", 10, base_price=600.0)
+    post = _make_clean_df("2025-12-01", 80, base_price=400.0)
+    raw_df = pd.concat([pre, mid, post])
+    assert "adjustment_mode" not in raw_df.attrs
+
+    fe = FeatureEngineer()
+    with patch(
+        "app.engines.prediction.feature_engineering.market_data.get_history",
+        AsyncMock(return_value=DataResult(raw_df, DataStatus.SUCCESS, "nse", adjustment_mode="RAW_EXCHANGE")),
+    ):
+        with pytest.raises(ValueError, match="100\\+ daily bars.*continuous"):
+            await fe.build_live_features("TMPV.NS")

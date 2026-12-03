@@ -532,6 +532,28 @@ def get_corporate_actions(symbol: str) -> List[CorporateActionMetadata]:
     return list(seen.values())
 
 
+def _action_window_bounds(
+    ca: CorporateActionMetadata,
+    *,
+    default_pad_days: int = 1,
+) -> tuple[Any, Any, Any]:
+    """Return UTC (effective_ts, window_start_inclusive, window_end_exclusive) for a corporate action."""
+    import pandas as pd
+
+    eff = pd.Timestamp(ca.effective_date, tz="UTC")
+    w_start = (
+        pd.Timestamp(ca.discontinuity_window_start, tz="UTC")
+        if ca.discontinuity_window_start
+        else eff - pd.Timedelta(days=default_pad_days)
+    )
+    w_end_date = (
+        pd.Timestamp(ca.discontinuity_window_end, tz="UTC")
+        if ca.discontinuity_window_end
+        else eff + pd.Timedelta(days=default_pad_days)
+    )
+    return eff, w_start, w_end_date + pd.Timedelta(days=1)
+
+
 def detect_unexplained_price_discontinuities(
     df: Any,
     symbol: Optional[str] = None,
@@ -539,7 +561,16 @@ def detect_unexplained_price_discontinuities(
     adjustment_mode: Optional[str] = None,
     log_return_threshold: float = 0.35,
 ) -> List[DiscontinuityEvent]:
-    """Detect step discontinuities without silently labeling unadjusted jumps as splits."""
+    """Detect step discontinuities without silently labeling unadjusted jumps as splits.
+
+    Handles:
+    - Large discontinuities (>= ``log_return_threshold``, default 0.35), including
+      persistent unadjusted demergers/spinoffs inside ``SPLIT_ADJUSTED`` series.
+    - Moderate corporate-action-sized jumps (``0.15 <= |log_ret| < log_return_threshold``,
+      e.g. 1:4 or 1:5 bonus issues) ONLY when multi-bar pre/post median regime persistence,
+      overnight gap dominance, and local stability distinguish them from ordinary
+      volatile market fluctuations.
+    """
     import math
     import pandas as pd
 
@@ -554,15 +585,19 @@ def detect_unexplained_price_discontinuities(
     actions = get_corporate_actions(symbol) if symbol else []
     events: List[DiscontinuityEvent] = []
     closes = pd.to_numeric(df["Close"], errors="coerce")
+    opens = pd.to_numeric(df["Open"], errors="coerce") if "Open" in df.columns else None
     idx = df.index
+    n_rows = len(df)
+    moderate_min_log = min(0.15, log_return_threshold)
 
-    for i in range(1, len(df)):
+    for i in range(1, n_rows):
         c_prev = float(closes.iloc[i - 1])
         c_curr = float(closes.iloc[i])
         if c_prev <= 0 or c_curr <= 0 or math.isnan(c_prev) or math.isnan(c_curr):
             continue
         log_ret = math.log(c_curr / c_prev)
-        if abs(log_ret) < log_return_threshold:
+        abs_lr = abs(log_ret)
+        if abs_lr < moderate_min_log:
             continue
 
         ts_prev = pd.Timestamp(idx[i - 1])
@@ -571,14 +606,56 @@ def detect_unexplained_price_discontinuities(
 
         matched_ca: Optional[CorporateActionMetadata] = None
         for ca in actions:
-            eff = pd.Timestamp(ca.effective_date, tz="UTC")
-            win_start = pd.Timestamp(ca.discontinuity_window_start, tz="UTC") if ca.discontinuity_window_start else eff - pd.Timedelta(days=35)
-            win_end = pd.Timestamp(ca.discontinuity_window_end + " 23:59:59", tz="UTC") if ca.discontinuity_window_end else eff + pd.Timedelta(days=35)
+            eff, win_start, win_end_excl = _action_window_bounds(ca, default_pad_days=35)
             t_p = ts_prev.tz_localize("UTC") if ts_prev.tzinfo is None else ts_prev.tz_convert("UTC")
             t_c = ts_curr.tz_localize("UTC") if ts_curr.tzinfo is None else ts_curr.tz_convert("UTC")
-            if (t_p <= eff <= t_c) or (win_start <= t_c <= win_end) or (win_start <= t_p <= win_end):
+            if (t_p <= eff <= t_c) or (win_start <= t_c < win_end_excl) or (win_start <= t_p < win_end_excl):
                 matched_ca = ca
                 break
+
+        # Evaluate neighborhood persistence & local baseline volatility
+        pre_slice = closes.iloc[max(0, i - 5) : i].dropna()
+        post_slice = closes.iloc[i : min(n_rows, i + 5)].dropna()
+        pre_med = float(pre_slice.median()) if not pre_slice.empty else c_prev
+        post_med = float(post_slice.median()) if not post_slice.empty else c_curr
+        regime_log_shift = math.log(post_med / pre_med) if (pre_med > 0 and post_med > 0) else 0.0
+        same_dir = (log_ret * regime_log_shift) > 0
+        persistent_regime_shift = (
+            len(pre_slice) >= 3
+            and len(post_slice) >= 3
+            and same_dir
+            and abs(regime_log_shift) >= max(0.14, 0.70 * abs_lr)
+        )
+        # Short-tail persistence when near the end of a series (2+ post bars holding step)
+        tail_persistent_shift = (
+            len(pre_slice) >= 3
+            and len(post_slice) == 2
+            and same_dir
+            and abs(regime_log_shift) >= max(0.14, 0.75 * abs_lr)
+        )
+
+        # Baseline step noise around bar i to separate structural steps from volatile churn
+        base_window = closes.iloc[max(0, i - 15) : i].dropna()
+        base_moves = [
+            abs(math.log(float(base_window.iloc[k]) / float(base_window.iloc[k - 1])))
+            for k in range(1, len(base_window))
+            if float(base_window.iloc[k]) > 0 and float(base_window.iloc[k - 1]) > 0
+        ]
+        pre_median_move = float(pd.Series(base_moves).median()) if base_moves else 0.0
+        post_window = closes.iloc[i : min(n_rows, i + 6)].dropna()
+        post_moves = [
+            abs(math.log(float(post_window.iloc[k]) / float(post_window.iloc[k - 1])))
+            for k in range(1, len(post_window))
+            if float(post_window.iloc[k]) > 0 and float(post_window.iloc[k - 1]) > 0
+        ]
+        post_median_move = float(pd.Series(post_moves).median()) if post_moves else 0.0
+
+        overnight_gap_ok = True
+        if opens is not None:
+            o_curr = float(opens.iloc[i])
+            if o_curr > 0 and not math.isnan(o_curr):
+                gap_log = math.log(o_curr / c_prev)
+                overnight_gap_ok = (gap_log * log_ret > 0) and (abs(gap_log) >= 0.50 * abs_lr)
 
         if matched_ca is not None:
             events.append(
@@ -595,42 +672,89 @@ def detect_unexplained_price_discontinuities(
                     notes=matched_ca.notes,
                 )
             )
-        elif adj_str in ("SPLIT_ADJUSTED", "DIVIDEND_SPLIT_ADJUSTED"):
-            events.append(
-                DiscontinuityEvent(
-                    timestamp=str(ts_curr),
-                    prev_timestamp=str(ts_prev),
-                    prev_close=c_prev,
-                    close=c_curr,
-                    pct_change=round(pct_chg, 6),
-                    log_return=round(log_ret, 6),
-                    classification="large_move_in_adjusted_series",
-                    corporate_action_type=None,
-                    action_required="review_anomaly",
-                    notes=(
-                        f"Large single-bar price move ({pct_chg * 100:.1f}%) in {adj_str} series; "
-                        "not presumed to be an exchange split."
-                    ),
+        elif abs_lr >= log_return_threshold:
+            if adj_str in ("SPLIT_ADJUSTED", "DIVIDEND_SPLIT_ADJUSTED"):
+                if persistent_regime_shift or tail_persistent_shift or abs_lr >= 0.50:
+                    events.append(
+                        DiscontinuityEvent(
+                            timestamp=str(ts_curr),
+                            prev_timestamp=str(ts_prev),
+                            prev_close=c_prev,
+                            close=c_curr,
+                            pct_change=round(pct_chg, 6),
+                            log_return=round(log_ret, 6),
+                            classification="unadjusted_corporate_action_in_adjusted_series",
+                            corporate_action_type=None,
+                            action_required="quarantine_and_reset_rolling",
+                            notes=(
+                                f"Persistent structural step discontinuity ({pct_chg * 100:.1f}%) in {adj_str} series "
+                                "(likely unadjusted demerger/spinoff/capital event); splitting rolling segments."
+                            ),
+                        )
+                    )
+                else:
+                    events.append(
+                        DiscontinuityEvent(
+                            timestamp=str(ts_curr),
+                            prev_timestamp=str(ts_prev),
+                            prev_close=c_prev,
+                            close=c_curr,
+                            pct_change=round(pct_chg, 6),
+                            log_return=round(log_ret, 6),
+                            classification="large_move_in_adjusted_series",
+                            corporate_action_type=None,
+                            action_required="review_anomaly",
+                            notes=(
+                                f"Large single-bar price move ({pct_chg * 100:.1f}%) in {adj_str} series; "
+                                "not presumed to be an exchange split."
+                            ),
+                        )
+                    )
+            else:
+                events.append(
+                    DiscontinuityEvent(
+                        timestamp=str(ts_curr),
+                        prev_timestamp=str(ts_prev),
+                        prev_close=c_prev,
+                        close=c_curr,
+                        pct_change=round(pct_chg, 6),
+                        log_return=round(log_ret, 6),
+                        classification="unverified_price_discontinuity",
+                        corporate_action_type=None,
+                        action_required="quarantine_and_reset_rolling",
+                        notes=(
+                            f"Unexplained step discontinuity ({pct_chg * 100:.1f}%) with adjustment_mode={adj_str}; "
+                            "refusing to assume split ratio or stitch rolling windows across break."
+                        ),
+                    )
                 )
-            )
         else:
-            events.append(
-                DiscontinuityEvent(
-                    timestamp=str(ts_curr),
-                    prev_timestamp=str(ts_prev),
-                    prev_close=c_prev,
-                    close=c_curr,
-                    pct_change=round(pct_chg, 6),
-                    log_return=round(log_ret, 6),
-                    classification="unverified_price_discontinuity",
-                    corporate_action_type=None,
-                    action_required="quarantine_and_reset_rolling",
-                    notes=(
-                        f"Unexplained step discontinuity ({pct_chg * 100:.1f}%) with adjustment_mode={adj_str}; "
-                        "refusing to assume split ratio or stitch rolling windows across break."
-                    ),
-                )
+            # Moderate discontinuity zone (15%..30%): catch bonus/rights step discontinuities
+            # without tripping normal volatile swings or mean-reverting shocks.
+            isolated_step = (
+                overnight_gap_ok
+                and abs_lr >= max(moderate_min_log, 3.5 * pre_median_move)
+                and post_median_move <= 0.45 * abs_lr
             )
+            if (persistent_regime_shift or tail_persistent_shift) and isolated_step:
+                events.append(
+                    DiscontinuityEvent(
+                        timestamp=str(ts_curr),
+                        prev_timestamp=str(ts_prev),
+                        prev_close=c_prev,
+                        close=c_curr,
+                        pct_change=round(pct_chg, 6),
+                        log_return=round(log_ret, 6),
+                        classification="suspected_corporate_action_discontinuity",
+                        corporate_action_type=None,
+                        action_required="quarantine_and_reset_rolling",
+                        notes=(
+                            f"Sustained isolated overnight step discontinuity ({pct_chg * 100:.1f}%, "
+                            f"regime_shift={(math.exp(regime_log_shift) - 1.0) * 100:.1f}%) consistent with "
+                            f"unadjusted bonus/rights/capital adjustment (adjustment_mode={adj_str})."
+                        ),
+                    )
+                )
 
     return events
 
@@ -658,21 +782,11 @@ def quarantine_corporate_action_bars(
         idx = idx.tz_convert("UTC")
 
     for ca in actions:
-        eff = pd.Timestamp(ca.effective_date, tz="UTC")
-        q_start = (
-            pd.Timestamp(ca.discontinuity_window_start, tz="UTC")
-            if ca.discontinuity_window_start
-            else eff - pd.Timedelta(days=1)
-        )
-        q_end = (
-            pd.Timestamp(ca.discontinuity_window_end + " 23:59:59", tz="UTC")
-            if ca.discontinuity_window_end
-            else eff + pd.Timedelta(days=1)
-        )
-        in_window = (idx >= q_start) & (idx <= q_end)
+        eff, q_start, q_end_excl = _action_window_bounds(ca, default_pad_days=1)
+        in_window = (idx >= q_start) & (idx < q_end_excl)
         dropped = int(in_window.sum())
         has_pre = bool((idx < q_start).any())
-        has_post = bool((idx > q_end).any())
+        has_post = bool((idx >= q_end_excl).any())
         boundary_crossed = bool((idx < eff).any() and (idx >= eff).any()) or (has_pre and has_post)
         if dropped > 0 or boundary_crossed:
             records.append(
@@ -680,7 +794,7 @@ def quarantine_corporate_action_bars(
                     "transition_type": ca.transition_type,
                     "effective_date": ca.effective_date,
                     "window_start": str(q_start),
-                    "window_end": str(q_end),
+                    "window_end": str(q_end_excl - pd.Timedelta(microseconds=1)),
                     "quarantined_bars": dropped,
                     "boundary_crossed": boundary_crossed,
                 }
@@ -730,9 +844,6 @@ def segment_ohlcv_by_continuity(
         adjustment_mode=adj_attr,
         log_return_threshold=log_return_threshold,
     )
-    if adj_attr is None and sum(1 for ev in events if ev.classification == "unverified_price_discontinuity") > 5:
-        # Unattributed synthetic noise series (e.g. IID random test fixtures bypassing normalize_ohlcv)
-        events = [ev for ev in events if ev.classification == "known_corporate_action_discontinuity"]
     break_timestamps = {
         ev.timestamp
         for ev in events
@@ -750,16 +861,19 @@ def segment_ohlcv_by_continuity(
 
         if not should_split and actions:
             for ca in actions:
-                eff = pd.Timestamp(ca.effective_date, tz="UTC")
+                eff, w_s, w_e_excl = _action_window_bounds(ca, default_pad_days=1)
                 if t_prev < eff <= t_curr:
                     should_split = True
                     break
-                if ca.discontinuity_window_start and ca.discontinuity_window_end:
-                    w_s = pd.Timestamp(ca.discontinuity_window_start, tz="UTC")
-                    w_e = pd.Timestamp(ca.discontinuity_window_end + " 23:59:59", tz="UTC")
-                    if t_prev < w_s and t_curr > w_e:
-                        should_split = True
-                        break
+                if t_prev < w_s and t_curr >= w_e_excl:
+                    should_split = True
+                    break
+                # Split immediately when transitioning into or out of a raw unquarantined action window
+                prev_in = w_s <= t_prev < w_e_excl
+                curr_in = w_s <= t_curr < w_e_excl
+                if prev_in != curr_in:
+                    should_split = True
+                    break
 
         if should_split:
             split_positions.append(i)

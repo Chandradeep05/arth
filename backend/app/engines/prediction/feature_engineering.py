@@ -127,7 +127,10 @@ class FeatureEngineer:
             (X, y) — feature DataFrame and target Series, both aligned by date.
             Rows with NaN in target (last 5 days) or across continuity breaks are excluded.
         """
-        from app.core.instrument_resolver import segment_ohlcv_by_continuity
+        from app.core.instrument_resolver import (
+            quarantine_corporate_action_bars,
+            segment_ohlcv_by_continuity,
+        )
         from app.core.pit import enforce_ohlcv_cutoff
         from app.data.market_data_provider import (
             AdjustmentMode,
@@ -163,13 +166,16 @@ class FeatureEngineer:
         if information_cutoff is not None and hist is not None and not hist.empty:
             hist = enforce_ohlcv_cutoff(hist, symbol, information_cutoff, interval="1d")
 
+        if hist is not None and not hist.empty:
+            hist = sync_adjustment_mode_attr(hist, getattr(history_result, "adjustment_mode", None))
+            hist, _ = quarantine_corporate_action_bars(hist, symbol)
+
         if hist is None or hist.empty or len(hist) < self.MIN_WARMUP_BARS:
             raise ValueError(
                 f"Insufficient data for {symbol}: need {self.MIN_WARMUP_BARS}+ daily bars "
                 f"for indicator warm-up (found {len(hist) if hist is not None else 0})"
             )
 
-        hist = sync_adjustment_mode_attr(hist, getattr(history_result, "adjustment_mode", None))
         verified_adj = ensure_consistent_adjustment_mode(
             {"historical": hist},
             allow_unverified=False,
@@ -241,7 +247,10 @@ class FeatureEngineer:
         - Verified comparable AdjustmentMode enforcement (rejects UNVERIFIED / mismatches)
         - Continuity segmentation so rolling windows never cross corporate actions
         """
-        from app.core.instrument_resolver import segment_ohlcv_by_continuity
+        from app.core.instrument_resolver import (
+            quarantine_corporate_action_bars,
+            segment_ohlcv_by_continuity,
+        )
         from app.core.pit import enforce_ohlcv_cutoff
         from app.data.market_data_provider import (
             ensure_consistent_adjustment_mode,
@@ -280,6 +289,11 @@ class FeatureEngineer:
         if hist is None or hist.empty:
             raise ValueError(f"Insufficient recent data for {symbol}: need 100+ daily bars for indicator warm-up (found 0)")
 
+        hist = sync_adjustment_mode_attr(hist, getattr(history_result, "adjustment_mode", None))
+        hist, _ = quarantine_corporate_action_bars(hist, symbol)
+        if hist is None or hist.empty:
+            raise ValueError(f"Insufficient recent data for {symbol}: need 100+ daily bars for indicator warm-up (found 0)")
+
         segments = segment_ohlcv_by_continuity(hist, symbol=symbol)
         if not segments:
             raise ValueError(f"Insufficient recent data for {symbol}: need 100+ daily bars for indicator warm-up (no continuous segment)")
@@ -291,7 +305,6 @@ class FeatureEngineer:
                 f"for indicator warm-up (found {len(latest_seg)} continuous)"
             )
 
-        hist = sync_adjustment_mode_attr(hist, getattr(history_result, "adjustment_mode", None))
         datasets_to_check: Dict[str, pd.DataFrame] = {"live": hist}
         if expected_adjustment_mode is not None:
             ref_df = pd.DataFrame({"_ref": [1.0]})
