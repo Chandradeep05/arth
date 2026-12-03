@@ -166,6 +166,7 @@ class FeatureEngineer:
                 f"daily bars within a single continuous segment for indicator warm-up"
             )
         df = pd.concat(computed_segments, axis=0).sort_index()
+        df["pb_ratio"] = np.nan  # No historical look-ahead leakage into price-only history
 
         # Select feature columns and drop NaN rows
         # Replace inf with NaN, THEN drop NaN rows.
