@@ -90,6 +90,18 @@ class PredictionModel:
                 X, y = await self._feature_engineer.build_features(symbol, period="2y")
                 live_features = await self._feature_engineer.build_live_features(symbol)
 
+                expected_cols = list(self._feature_engineer.FEATURE_NAMES)
+                if X.attrs.get("feature_version") is not None:
+                    if X.attrs.get("feature_version") != self._feature_engineer.ACTIVE_FEATURE_VERSION:
+                        raise ValueError(
+                            f"Feature version mismatch for {symbol}: "
+                            f"expected {self._feature_engineer.ACTIVE_FEATURE_VERSION}, got {X.attrs.get('feature_version')}"
+                        )
+                    if list(X.columns) != expected_cols:
+                        raise ValueError(
+                            f"Feature schema mismatch for {symbol}: expected {expected_cols}, got {list(X.columns)}"
+                        )
+
                 logger.info(
                     "prediction_training",
                     symbol=symbol,
@@ -102,6 +114,12 @@ class PredictionModel:
                 train_end = max(0, split_idx - 5)
                 X_train, y_train = X.iloc[:train_end], y.iloc[:train_end]
                 X_val, y_val = X.iloc[split_idx:], y.iloc[split_idx:]
+                min_train = 10 if X.attrs.get("feature_version") is not None else 1
+                if len(X_train) < min_train or len(X_val) < 1:
+                    raise ValueError(
+                        f"Insufficient post-warmup training/validation samples for {symbol}: "
+                        f"train={len(X_train)}, val={len(X_val)}"
+                    )
 
                 # Train XGBoost
                 model = xgb.XGBRegressor(
@@ -130,8 +148,12 @@ class PredictionModel:
                 mae = float(mean_absolute_error(y_val, y_pred_val))
 
                 # Predict live
-                live_df = pd.DataFrame([live_features])
-                live_df = live_df[X.columns]  # Ensure column order matches
+                missing_live = [c for c in X.columns if c not in live_features]
+                if missing_live:
+                    raise ValueError(
+                        f"Live feature schema missing columns {missing_live} for {symbol}; abstaining."
+                    )
+                live_df = pd.DataFrame([{c: live_features[c] for c in X.columns}])[X.columns].astype(float)
                 # Sanitize infinities → NaN. Preserve NaN for fundamental columns
                 # (pe_ratio, pb_ratio, market_cap_log) — XGBoost handles NaN natively.
                 # Technical features must be valid and non-null; reject and abstain if missing.

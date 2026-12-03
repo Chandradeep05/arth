@@ -297,9 +297,11 @@ def test_unexplained_price_discontinuity_detected_without_false_split_and_resets
 
 @pytest.mark.asyncio
 async def test_feature_engineer_resets_rolling_across_quarantined_and_broken_segments():
-    # Two clean blocks separated by a demerger quarantine break (2025-07-01..2025-08-29 and 2025-12-01..2026-03-31)
-    seg1 = _make_clean_df("2025-07-01", 44, base_price=700.0)
-    seg2 = _make_clean_df("2025-12-01", 80, base_price=400.0)
+    # Two clean blocks >= 100 bars separated by a demerger quarantine break (prior to 2025-09-01 and after 2025-11-30)
+    seg1 = _make_clean_df("2025-03-03", 130, base_price=700.0)
+    seg1 = seg1[seg1.index < pd.Timestamp("2025-09-01", tz="UTC")]
+    assert len(seg1) >= 120
+    seg2 = _make_clean_df("2025-12-01", 130, base_price=400.0)
     combined = pd.concat([seg1, seg2])
     combined.attrs["adjustment_mode"] = AdjustmentMode.RAW_EXCHANGE.value
 
@@ -307,12 +309,14 @@ async def test_feature_engineer_resets_rolling_across_quarantined_and_broken_seg
     with patch("app.engines.prediction.feature_engineering.market_data.get_history", AsyncMock(return_value=DataResult(combined, DataStatus.SUCCESS, "nse", adjustment_mode="RAW_EXCHANGE"))):
         X, y = await fe.build_features("TMPV.NS", period="2y")
 
-    # No row inside seg1's tail 5 bars may bridge into seg2, and no row in seg2's initial 34 bars (MACD warm-up) may borrow from seg1!
+    # No row inside seg1's tail 5 bars may bridge into seg2, and seg2 must re-warm for 100 bars before emitting rows!
     seg1_tail_start = seg1.index[-5]
     assert not ((X.index >= seg1_tail_start) & (X.index < seg2.index[0])).any()
-    assert X[X.index >= seg2.index[0]].index.min() >= seg2.index[33]
+    assert X[X.index >= seg2.index[0]].index.min() >= seg2.index[99]
 
-    # Live features must reset to latest post-demerger segment (only 80 bars < 100) and abstain cleanly!
-    with patch("app.engines.prediction.feature_engineering.market_data.get_history", AsyncMock(return_value=DataResult(combined, DataStatus.SUCCESS, "nse", adjustment_mode="RAW_EXCHANGE"))):
+    # Live features must reset to latest post-demerger segment and abstain when that segment < 100 bars!
+    short_post = pd.concat([seg1, _make_clean_df("2025-12-01", 80, base_price=400.0)])
+    short_post.attrs["adjustment_mode"] = AdjustmentMode.RAW_EXCHANGE.value
+    with patch("app.engines.prediction.feature_engineering.market_data.get_history", AsyncMock(return_value=DataResult(short_post, DataStatus.SUCCESS, "nse", adjustment_mode="RAW_EXCHANGE"))):
         with pytest.raises(ValueError, match="100\\+ daily bars.*continuous"):
             await fe.build_live_features("TMPV.NS")

@@ -58,6 +58,13 @@ class FeatureEngineer:
     # V2 features with scale-invariant normalized technical signals (M1.5)
     FEATURE_NAMES_V2 = FEATURE_NAMES_V1 + ["macd_signal_norm"]
     ACTIVE_FEATURE_VERSION = "v1"
+    MIN_WARMUP_BARS = 100
+    MIN_COMPLETE_HISTORICAL_ROWS = 20
+    _NAN_PRESERVE_COLS = {"pb_ratio", "pe_ratio", "market_cap_log"}
+    _REQUIRED_PRICE_TECH_FEATURES = {
+        "return_1d", "return_5d", "return_20d", "volatility_20d", "gap",
+        "rsi_14", "macd_signal", "bb_position", "volume_ratio_20d", "volume_trend_5d",
+    }
 
     @classmethod
     def _compute_segment_features(
@@ -137,19 +144,27 @@ class FeatureEngineer:
         if information_cutoff is not None and hist is not None and not hist.empty:
             hist = enforce_ohlcv_cutoff(hist, symbol, information_cutoff, interval="1d")
 
-        if hist is None or hist.empty or len(hist) < 30:
-            raise ValueError(f"Insufficient data for {symbol}: need 30+ daily bars")
+        if hist is None or hist.empty or len(hist) < self.MIN_WARMUP_BARS:
+            raise ValueError(
+                f"Insufficient data for {symbol}: need {self.MIN_WARMUP_BARS}+ daily bars "
+                f"for indicator warm-up (found {len(hist) if hist is not None else 0})"
+            )
 
         # Compute rolling indicators and forward target per continuous segment so no
-        # calculation bridges across corporate actions, quarantined gaps, or unverified breaks.
+        # calculation bridges across corporate actions, quarantined gaps, or unverified breaks,
+        # and drop the initial (MIN_WARMUP_BARS - 1) burn-in bars per segment for live warm-up parity.
+        burn_in = self.MIN_WARMUP_BARS - 1
         segments = segment_ohlcv_by_continuity(hist, symbol=symbol)
         computed_segments = [
-            self._compute_segment_features(seg, include_target=True)
+            self._compute_segment_features(seg, include_target=True).iloc[burn_in:]
             for seg in segments
-            if not seg.empty
+            if len(seg) >= self.MIN_WARMUP_BARS
         ]
         if not computed_segments:
-            raise ValueError(f"No continuous OHLCV segments available for {symbol}")
+            raise ValueError(
+                f"Insufficient continuous history for {symbol}: need {self.MIN_WARMUP_BARS}+ "
+                f"daily bars within a single continuous segment for indicator warm-up"
+            )
         df = pd.concat(computed_segments, axis=0).sort_index()
 
         # Select feature columns and drop NaN rows
@@ -157,17 +172,21 @@ class FeatureEngineer:
         # CRITICAL: dropna() does NOT remove inf — XGBoost crashes on inf values.
         # CRITICAL: Exclude pb_ratio/pe_ratio/market_cap_log from dropna subset, as they are NaN
         # when provider fundamentals are unavailable. XGBoost handles NaN natively.
-        feature_cols = self.FEATURE_NAMES
-        _always_nan = {"pb_ratio", "pe_ratio", "market_cap_log"}
-        dropna_cols = [c for c in feature_cols if c not in _always_nan] + ["target_5d"]
+        feature_cols = list(self.FEATURE_NAMES)
+        dropna_cols = [c for c in feature_cols if c not in self._NAN_PRESERVE_COLS] + ["target_5d"]
         df_features = df[feature_cols + ["target_5d"]]
         df_features = df_features.replace([np.inf, -np.inf], np.nan).dropna(subset=dropna_cols)
 
-        if len(df_features) < 20:
-            raise ValueError(f"Too few complete rows for {symbol}: {len(df_features)}")
+        if len(df_features) < self.MIN_COMPLETE_HISTORICAL_ROWS:
+            raise ValueError(
+                f"Too few complete post-warmup rows for {symbol}: {len(df_features)} "
+                f"(need {self.MIN_COMPLETE_HISTORICAL_ROWS}+)"
+            )
 
-        X = df_features[feature_cols]
-        y = df_features["target_5d"]
+        X = df_features[feature_cols].astype(float)
+        y = df_features["target_5d"].astype(float)
+        X.attrs["feature_version"] = self.ACTIVE_FEATURE_VERSION
+        X.attrs["min_warmup_bars"] = self.MIN_WARMUP_BARS
 
         return X, y
 
@@ -218,30 +237,35 @@ class FeatureEngineer:
             raise ValueError(f"Insufficient recent data for {symbol}: need 100+ daily bars for indicator warm-up (no continuous segment)")
         latest_seg = segments[-1]
 
-        if len(latest_seg) < 100:
+        if len(latest_seg) < self.MIN_WARMUP_BARS:
             raise ValueError(
-                f"Insufficient recent data for {symbol}: need 100+ daily bars for indicator warm-up (found {len(latest_seg)} continuous)"
+                f"Insufficient recent data for {symbol}: need {self.MIN_WARMUP_BARS}+ daily bars "
+                f"for indicator warm-up (found {len(latest_seg)} continuous)"
             )
 
-        # Compute all features identically to historical segments, take the last row
+        valid_close_bars = int(pd.to_numeric(latest_seg["Close"], errors="coerce").dropna().shape[0])
+        if valid_close_bars < self.MIN_WARMUP_BARS:
+            raise ValueError(
+                f"Insufficient valid price observations for {symbol}: need {self.MIN_WARMUP_BARS}+ "
+                f"daily bars for indicator warm-up (found {valid_close_bars})"
+            )
+
+        # Compute all features identically to historical segments, validate post-burn-in tail
         df = self._compute_segment_features(latest_seg, include_target=False)
+        warmed = df.iloc[self.MIN_WARMUP_BARS - 1 :]
+        if warmed.empty:
+            raise ValueError(
+                f"Insufficient warmed observations for {symbol}: need {self.MIN_WARMUP_BARS}+ daily bars for indicator warm-up"
+            )
 
-        last = df.iloc[-1]
-        features = {}
-
-        # M1.2: Core price and technical features where missing values indicate insufficient warm-up
-        # Must ABSTAIN rather than silently converting to 0.0 false signals
-        _REQUIRED_PRICE_TECH_FEATURES = {
-            "return_1d", "return_5d", "return_20d", "volatility_20d", "gap",
-            "rsi_14", "macd_signal", "bb_position", "volume_ratio_20d"
-        }
-        _NAN_PRESERVE_COLS = {"pe_ratio", "pb_ratio", "market_cap_log"}
+        last = warmed.iloc[-1]
+        features: Dict[str, float] = {}
 
         for col in self.FEATURE_NAMES:
             val = last.get(col)
-            if col in _NAN_PRESERVE_COLS:
+            if col in self._NAN_PRESERVE_COLS:
                 features[col] = np.nan  # Always NaN — match training
-            elif col in _REQUIRED_PRICE_TECH_FEATURES:
+            elif col in self._REQUIRED_PRICE_TECH_FEATURES:
                 if val is None or pd.isna(val) or np.isinf(val):
                     raise ValueError(
                         f"Feature '{col}' could not be computed for {symbol} (insufficient history or incomplete warm-up). "
@@ -249,12 +273,30 @@ class FeatureEngineer:
                     )
                 features[col] = float(val)
             else:
-                features[col] = _safe(val, 0.0)
+                if val is None or pd.isna(val) or np.isinf(val):
+                    raise ValueError(
+                        f"Feature '{col}' is invalid/missing for {symbol}; abstaining from prediction."
+                    )
+                features[col] = float(val)
 
         # Also store normalized MACD feature for V2 consumers
-        features["macd_signal_norm"] = float(last.get("macd_signal_norm", np.nan))
+        macd_norm = last.get("macd_signal_norm", np.nan)
+        features["macd_signal_norm"] = float(macd_norm) if macd_norm is not None else np.nan
 
         return features
+
+    async def build_live_feature_frame(
+        self,
+        symbol: str,
+        information_cutoff: Any = None,
+    ) -> pd.DataFrame:
+        """Return single-row DataFrame matching ``build_features()[0]`` schema, column order, and dtypes."""
+        features = await self.build_live_features(symbol, information_cutoff=information_cutoff)
+        cols = list(self.FEATURE_NAMES)
+        frame = pd.DataFrame([{c: features[c] for c in cols}])[cols].astype(float)
+        frame.attrs["feature_version"] = self.ACTIVE_FEATURE_VERSION
+        frame.attrs["min_warmup_bars"] = self.MIN_WARMUP_BARS
+        return frame
 
     # ── Technical indicator helpers ──
 
@@ -281,3 +323,4 @@ FEATURE_NAMES_V1 = FeatureEngineer.FEATURE_NAMES_V1
 FEATURE_NAMES_V2 = FeatureEngineer.FEATURE_NAMES_V2
 FEATURE_NAMES = FeatureEngineer.FEATURE_NAMES
 ACTIVE_FEATURE_VERSION = FeatureEngineer.ACTIVE_FEATURE_VERSION
+MIN_WARMUP_BARS = FeatureEngineer.MIN_WARMUP_BARS
