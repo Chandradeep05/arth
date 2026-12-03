@@ -134,11 +134,16 @@ class PredictionModel:
                 live_df = live_df[X.columns]  # Ensure column order matches
                 # Sanitize infinities → NaN. Preserve NaN for fundamental columns
                 # (pe_ratio, pb_ratio, market_cap_log) — XGBoost handles NaN natively.
-                # Fill other NaNs with 0 to avoid errors in non-fundamental features.
+                # Technical features must be valid and non-null; reject and abstain if missing.
                 _NAN_PRESERVE = {"pe_ratio", "pb_ratio", "market_cap_log"}
                 live_df = live_df.replace([np.inf, -np.inf], np.nan)
-                fill_cols = [c for c in live_df.columns if c not in _NAN_PRESERVE]
-                live_df[fill_cols] = live_df[fill_cols].fillna(0)
+                non_fund_cols = [c for c in live_df.columns if c not in _NAN_PRESERVE]
+                invalid_cols = [c for c in non_fund_cols if live_df[c].isna().any()]
+                if invalid_cols:
+                    raise ValueError(
+                        f"Features {invalid_cols} contain NaN or non-finite values for {symbol}. "
+                        f"Abstaining from prediction to prevent false zero-imputation signals."
+                    )
                 live_pred = await asyncio.to_thread(model.predict, live_df)
                 predicted_return = float(live_pred[0])
 

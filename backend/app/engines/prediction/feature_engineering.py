@@ -57,6 +57,7 @@ class FeatureEngineer:
 
     # V2 features with scale-invariant normalized technical signals (M1.5)
     FEATURE_NAMES_V2 = FEATURE_NAMES_V1 + ["macd_signal_norm"]
+    ACTIVE_FEATURE_VERSION = "v1"
 
     async def build_features(
         self,
@@ -154,8 +155,8 @@ class FeatureEngineer:
             raise ValueError(f'Historical data unavailable for {symbol}: {reason}')
         hist = history_result.data
 
-        if hist is None or hist.empty or len(hist) < 35:
-            raise ValueError(f"Insufficient recent data for {symbol}: need 35+ daily bars for indicator warm-up")
+        if hist is None or hist.empty or len(hist) < 100:
+            raise ValueError(f"Insufficient recent data for {symbol}: need 100+ daily bars for indicator warm-up (found {len(hist) if hist is not None else 0})")
 
         # No need to flatten — MarketDataProvider returns standardized columns
         df = hist.copy()
@@ -236,3 +237,4 @@ class FeatureEngineer:
 FEATURE_NAMES_V1 = FeatureEngineer.FEATURE_NAMES_V1
 FEATURE_NAMES_V2 = FeatureEngineer.FEATURE_NAMES_V2
 FEATURE_NAMES = FeatureEngineer.FEATURE_NAMES
+ACTIVE_FEATURE_VERSION = FeatureEngineer.ACTIVE_FEATURE_VERSION
