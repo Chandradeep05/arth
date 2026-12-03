@@ -515,13 +515,14 @@ except Exception as e:
 
 
 # ══════════════════════════════════════════════════════════════════
-print(f"\n{'='*60}")
-print(f"  RESULTS: {passed} passed, {failed} failed, {skipped} skipped")
-print(f"{'='*60}")
+if __name__ == "__main__":
+    print(f"\n{'='*60}")
+    print(f"  RESULTS: {passed} passed, {failed} failed, {skipped} skipped")
+    print(f"{'='*60}")
 
-if failed > 0:
-    print(f"\n  ⚠ {failed} test(s) failed — review before deploying.")
-    sys.exit(1)
-else:
-    print(f"\n  ✅ All tests passed — integration contracts verified.")
-    sys.exit(0)
+    if failed > 0:
+        print(f"\n  ⚠ {failed} test(s) failed — review before deploying.")
+        sys.exit(1)
+    else:
+        print(f"\n  ✅ All tests passed — integration contracts verified.")
+        sys.exit(0)

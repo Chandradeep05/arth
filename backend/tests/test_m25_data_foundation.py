@@ -214,7 +214,7 @@ async def test_feature_engineering_abstention_on_unwarmed_indicators():
 
     fe = FeatureEngineer()
     with patch("app.engines.prediction.feature_engineering.market_data.get_history", AsyncMock(return_value=mock_result)):
-        with pytest.raises(ValueError, match="need 35\\+ daily bars for indicator warm-up"):
+        with pytest.raises(ValueError, match="need 100\\+ daily bars for indicator warm-up"):
             await fe.build_live_features("TEST")
 
 
@@ -259,3 +259,178 @@ def test_feature_names_v2_scale_invariance():
     assert "macd_signal_norm" in FEATURE_NAMES_V2
     assert "macd_signal" in FEATURE_NAMES_V1
     assert "macd_signal_norm" not in FEATURE_NAMES_V1
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 9. ARTH-50 Benchmark & Cohort Invariant Verification
+# ─────────────────────────────────────────────────────────────────────────────
+
+def test_arth50_canonical_composition_and_pinned_hash():
+    """Verify ARTH-50 benchmark composition: 50 unique instruments, 25 NSE, 25 US, and literal SHA-256."""
+    from app.core.arth50 import (
+        ARTH_50_SYMBOLS,
+        PINNED_ARTH_50_HASH,
+        ARTH_50_HASH,
+        get_arth50_indian_symbols,
+        get_arth50_us_symbols,
+    )
+    from app.core.instrument_resolver import resolve_instrument, Market
+
+    # 1. Exact count and uniqueness
+    assert len(ARTH_50_SYMBOLS) == 50
+    assert len(set(ARTH_50_SYMBOLS)) == 50
+
+    # 2. Balanced 25 IN / 25 US split
+    in_syms = get_arth50_indian_symbols()
+    us_syms = get_arth50_us_symbols()
+    assert len(in_syms) == 25
+    assert len(us_syms) == 25
+    assert len(in_syms) + len(us_syms) == 50
+
+    for sym in in_syms:
+        assert sym.endswith(".NS")
+        res = resolve_instrument(sym)
+        assert res.market == Market.IN
+        assert res.is_supported is True
+
+    for sym in us_syms:
+        assert not sym.endswith(".NS")
+        res = resolve_instrument(sym)
+        assert res.market == Market.US
+        assert res.is_supported is True
+
+    # 3. Literal pinned hash verification
+    assert ARTH_50_HASH == PINNED_ARTH_50_HASH
+    assert PINNED_ARTH_50_HASH == "e4a8efc14cbe1a8fbb9c7db48dd578ce658f50fd7c1440eb1766fdfef37da2c3"
+
+    # 4. Cohort is benchmark only, not product allowlist
+    # High-profile active instruments not in ARTH-50 must remain supported
+    res_dis = resolve_instrument("DIS")
+    assert res_dis.is_supported is True
+    res_wipro = resolve_instrument("WIPRO.NS")
+    assert res_wipro.is_supported is True
+
+
+def test_normalize_ohlcv_rejects_missing_datetime():
+    """DataFrames without DatetimeIndex or timestamp column must be rejected (no RangeIndex leakage)."""
+    df_no_dt = pd.DataFrame({
+        "Open": [100.0, 101.0],
+        "High": [105.0, 106.0],
+        "Low": [95.0, 96.0],
+        "Close": [102.0, 103.0],
+        "Volume": [1000.0, 1100.0],
+    })
+    # Has valid OHLCV columns, but only RangeIndex(0, 2)
+    assert normalize_ohlcv(df_no_dt) is None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 10. TwelveData AdjustmentMode & Request Parameter Semantics
+# ─────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interval,expected_td_interval", [
+    ("1d", "1day"),
+    ("1wk", "1week"),
+    ("1mo", "1month"),
+])
+async def test_twelvedata_daily_weekly_monthly_sends_adjust_splits(interval, expected_td_interval):
+    """
+    TwelveData /time_series supports adjust=splits for daily, weekly, and monthly bars.
+    Adapter must explicitly send adjust='splits' and label metadata SPLIT_ADJUSTED.
+    """
+    from app.data.adapters.twelvedata import TwelveDataAdapter, _cache
+
+    _cache.clear()
+    adapter = TwelveDataAdapter()
+    captured_calls = []
+
+    async def fake_throttled(endpoint, params, cache_key=None, cache_ttl=0, quota_count=1):
+        captured_calls.append((endpoint, dict(params), cache_key))
+        return {
+            "values": [
+                {"datetime": "2026-01-05", "open": "200.0", "high": "205.0", "low": "198.0", "close": "203.0", "volume": "5000"},
+                {"datetime": "2026-01-02", "open": "199.0", "high": "204.0", "low": "197.0", "close": "201.0", "volume": "4800"},
+            ]
+        }
+
+    with patch.object(adapter, "_throttled_request", side_effect=fake_throttled):
+        adapter_res = await adapter.get_ohlcv("AAPL", period="1mo", interval=interval)
+
+    assert len(captured_calls) == 1
+    endpoint, req_params, _ = captured_calls[0]
+    assert endpoint == "time_series"
+    assert req_params["interval"] == expected_td_interval
+    assert req_params.get("adjust") == "splits"
+    assert adapter_res is not None
+    assert adapter_res.get("adjustment_mode") == "SPLIT_ADJUSTED"
+
+    # End-to-end MarketDataProvider.get_history preserves SPLIT_ADJUSTED
+    provider = MarketDataProvider.__new__(MarketDataProvider)
+    provider._twelve = MagicMock()
+    provider._twelve.get_ohlcv = AsyncMock(return_value=adapter_res)
+    provider._nse = MagicMock()
+    provider._get_upstox = MagicMock(return_value=None)
+    provider._normalize_symbol = lambda s: s
+    provider._get_chain = lambda s, op: ["twelvedata"]
+
+    hist_res = await provider.get_history("AAPL", period="1mo", interval=interval)
+    assert hist_res.status == DataStatus.SUCCESS
+    assert hist_res.data is not None and not hist_res.data.empty
+    assert hist_res.data.attrs.get("adjustment_mode") == "SPLIT_ADJUSTED"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interval,expected_td_interval", [
+    ("1h", "1h"),
+    ("5m", "5min"),
+    ("15m", "15min"),
+    ("1m", "1min"),
+    ("4h", "1day"),  # unrecognized fallback interval must NOT be promoted to SPLIT_ADJUSTED
+])
+async def test_twelvedata_intraday_and_unknown_intervals_do_not_claim_split_adjusted(interval, expected_td_interval):
+    """
+    Per TwelveData docs, intraday bars are unadjusted (not split-adjusted).
+    Adapter must NOT send adjust=splits for intraday/unknown intervals, and
+    MarketDataProvider must label them UNVERIFIED (never SPLIT_ADJUSTED or RAW_EXCHANGE).
+    """
+    from app.data.adapters.twelvedata import TwelveDataAdapter, _cache
+
+    _cache.clear()
+    adapter = TwelveDataAdapter()
+    captured_calls = []
+
+    async def fake_throttled(endpoint, params, cache_key=None, cache_ttl=0, quota_count=1):
+        captured_calls.append((endpoint, dict(params), cache_key))
+        return {
+            "values": [
+                {"datetime": "2026-01-05", "open": "200.0", "high": "205.0", "low": "198.0", "close": "203.0", "volume": "5000"},
+            ]
+        }
+
+    with patch.object(adapter, "_throttled_request", side_effect=fake_throttled):
+        adapter_res = await adapter.get_ohlcv("AAPL", period="1mo", interval=interval)
+
+    assert len(captured_calls) == 1
+    endpoint, req_params, _ = captured_calls[0]
+    assert endpoint == "time_series"
+    assert req_params["interval"] == expected_td_interval
+    assert "adjust" not in req_params
+    assert adapter_res is not None
+    assert adapter_res.get("adjustment_mode") == "UNVERIFIED"
+
+    # MarketDataProvider must preserve UNVERIFIED (both with dict response and legacy list response)
+    provider = MarketDataProvider.__new__(MarketDataProvider)
+    provider._twelve = MagicMock()
+    provider._twelve.get_ohlcv = AsyncMock(return_value=adapter_res["bars"])
+    provider._nse = MagicMock()
+    provider._get_upstox = MagicMock(return_value=None)
+    provider._normalize_symbol = lambda s: s
+    provider._get_chain = lambda s, op: ["twelvedata"]
+
+    hist_res = await provider.get_history("AAPL", period="1mo", interval=interval)
+    assert hist_res.status == DataStatus.SUCCESS
+    actual_mode = hist_res.data.attrs.get("adjustment_mode")
+    assert actual_mode == "UNVERIFIED", (
+        f"Intraday/unrecognized TwelveData interval '{interval}' must be UNVERIFIED, got '{actual_mode}'"
+    )
