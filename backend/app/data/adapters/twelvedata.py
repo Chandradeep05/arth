@@ -75,6 +75,19 @@ class TwelveDataAdapter(BaseDataAdapter):
 
     adapter_name = "twelvedata"
 
+    # TwelveData /time_series supports `adjust` in {all, splits, dividends, none} with
+    # default `splits` for daily, weekly, and monthly bars; intraday bars are unadjusted.
+    SPLIT_ADJUSTED_INTERVALS = frozenset({"1d", "1wk", "1mo", "1day", "1week", "1month"})
+    INTRADAY_INTERVALS = frozenset({"1m", "5m", "15m", "30m", "1h", "1min", "5min", "15min", "30min"})
+
+    @classmethod
+    def adjustment_mode_for_interval(cls, interval: str) -> str:
+        """Return the AdjustmentMode value justified by TwelveData interval semantics."""
+        norm = (interval or "").strip().lower()
+        if norm in cls.SPLIT_ADJUSTED_INTERVALS:
+            return "SPLIT_ADJUSTED"
+        return "UNVERIFIED"
+
     @staticmethod
     def _cache_get(key: str) -> Optional[Any]:
         """Get from cache if not expired."""
@@ -291,17 +304,37 @@ class TwelveDataAdapter(BaseDataAdapter):
         outputsize = period_to_size.get(period, 22)
 
         # Map intervals
+        norm_interval = (interval or "1d").strip().lower()
         interval_map = {
             "1d": "1day", "1wk": "1week", "1mo": "1month",
+            "1day": "1day", "1week": "1week", "1month": "1month",
             "1h": "1h", "5m": "5min", "15m": "15min", "1m": "1min",
+            "5min": "5min", "15min": "15min", "1min": "1min",
         }
-        td_interval = interval_map.get(interval, "1day")
+        td_interval = interval_map.get(norm_interval, "1day")
+        is_split_adjusted = (
+            norm_interval in self.SPLIT_ADJUSTED_INTERVALS
+            and td_interval in ("1day", "1week", "1month")
+        )
+        adj_mode = self.adjustment_mode_for_interval(norm_interval if is_split_adjusted else "unverified")
+
+        request_params: Dict[str, Any] = {
+            "symbol": symbol,
+            "interval": td_interval,
+            "outputsize": outputsize,
+        }
+        if is_split_adjusted:
+            # Explicitly pin documented split-adjusted behavior for daily/weekly/monthly bars.
+            # Intraday and unrecognized fallback intervals must NOT send adjust=splits.
+            request_params["adjust"] = "splits"
+
+        cache_adjust_tag = "splits" if is_split_adjusted else "unverified"
 
         async def _fetch():
             data = await self._throttled_request(
                 "time_series",
-                {"symbol": symbol, "interval": td_interval, "outputsize": outputsize},
-                cache_key=f"ohlcv:{symbol}:{period}:{interval}",
+                dict(request_params),
+                cache_key=f"ohlcv:{symbol}:{period}:{td_interval}:{cache_adjust_tag}",
                 cache_ttl=_CACHE_TTL_OHLCV,
             )
             if data is None or "values" not in data:
@@ -324,7 +357,7 @@ class TwelveDataAdapter(BaseDataAdapter):
                 except (ValueError, KeyError):
                     continue
 
-            return {"bars": bars}
+            return {"bars": bars, "adjustment_mode": adj_mode}
 
         return await self.execute_with_resilience(_fetch)
 

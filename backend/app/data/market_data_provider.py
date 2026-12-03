@@ -22,6 +22,13 @@ class DataStatus(Enum):
     RATE_LIMITED = "RATE_LIMITED"
     TEMPORARY_ERROR = "TEMPORARY_ERROR"
 
+
+class AdjustmentMode(str, Enum):
+    RAW_EXCHANGE = "RAW_EXCHANGE"
+    SPLIT_ADJUSTED = "SPLIT_ADJUSTED"
+    DIVIDEND_SPLIT_ADJUSTED = "DIVIDEND_SPLIT_ADJUSTED"
+    UNVERIFIED = "UNVERIFIED"
+
 @dataclass
 class DataResult:
     data: Any | None
@@ -231,20 +238,32 @@ def normalize_ohlcv(data: Any, source: str = "unknown", adjustment_mode: str = "
         if not all(col in df.columns for col in required):
             return None
 
-        # Parse datetime if available
-        if 'Datetime' in df.columns:
-            dt_series = df['Datetime']
-            if isinstance(dt_series, pd.DataFrame):
-                dt_series = dt_series.iloc[:, 0]
-            import numpy as np
-            valid_dt = dt_series.dropna()
-            sample = valid_dt.iloc[0] if not valid_dt.empty else None
-            if isinstance(sample, (int, float, np.integer, np.floating)):
-                unit = 'ms' if sample > 1e11 else 's'
-                df['Datetime'] = pd.to_datetime(dt_series, unit=unit, utc=True)
-            else:
-                df['Datetime'] = pd.to_datetime(dt_series, utc=True)
-            df = df.set_index('Datetime')
+        # Mandatory Datetime requirement: fail closed if no valid timestamp column is present
+        if 'Datetime' not in df.columns:
+            return None
+
+        dt_series = df['Datetime']
+        if isinstance(dt_series, pd.DataFrame):
+            dt_series = dt_series.iloc[:, 0]
+        import numpy as np
+        valid_dt = dt_series.dropna()
+        if valid_dt.empty:
+            return None
+        sample = valid_dt.iloc[0]
+        if isinstance(sample, (int, float, np.integer, np.floating)):
+            unit = 'ms' if sample > 1e11 else 's'
+            df['Datetime'] = pd.to_datetime(dt_series, unit=unit, utc=True, errors='coerce')
+        else:
+            df['Datetime'] = pd.to_datetime(dt_series, utc=True, errors='coerce')
+
+        # Drop rows where Datetime conversion failed
+        df = df.dropna(subset=['Datetime'])
+        if df.empty:
+            return None
+        df = df.set_index('Datetime')
+
+        if not isinstance(df.index, pd.DatetimeIndex):
+            return None
 
         # Select only required columns
         df = df[required]
@@ -253,7 +272,6 @@ def normalize_ohlcv(data: Any, source: str = "unknown", adjustment_mode: str = "
         for col in required:
             df[col] = pd.to_numeric(df[col], errors='coerce')
 
-        import numpy as np
         # Drop rows with NaN or infinite values
         df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=required)
         if df.empty:
@@ -285,13 +303,13 @@ def normalize_ohlcv(data: Any, source: str = "unknown", adjustment_mode: str = "
             return None
 
         # Deduplicate timestamps, keeping last
-        if isinstance(df.index, pd.DatetimeIndex):
-            df = df[~df.index.duplicated(keep='last')]
-            df = df.sort_index(ascending=True)
+        df = df[~df.index.duplicated(keep='last')]
+        df = df.sort_index(ascending=True)
 
         # Record audit metadata in DataFrame attributes
+        adj_val = adjustment_mode.value if isinstance(adjustment_mode, AdjustmentMode) else str(adjustment_mode)
         df.attrs['source'] = source
-        df.attrs['adjustment_mode'] = adjustment_mode
+        df.attrs['adjustment_mode'] = adj_val
 
         return df
     except Exception as e:
@@ -359,7 +377,23 @@ class MarketDataProvider:
 
     def _get_chain(self, symbol: str, capability: str, allow_nse_fallback: bool = True) -> List[str]:
         s = self._normalize_symbol(symbol)
-        is_indian = is_indian_symbol(s)
+        from app.core.instrument_resolver import resolve_instrument, Market, AssetClass
+        res = resolve_instrument(s)
+
+        # Fail closed on unknown or unsupported instruments
+        if res.market == Market.UNKNOWN or not res.is_supported:
+            return []
+
+        # Indices handling: verify provider support
+        if res.asset_class == AssetClass.INDEX:
+            if res.market == Market.IN:
+                return ["nse"] if allow_nse_fallback and capability in ["quote", "history"] else []
+            prov = res.provider_tickers
+            if "twelvedata" in prov and capability in ["quote", "history"]:
+                return ["twelvedata"]
+            return []
+
+        is_indian = is_indian_symbol(s) or res.market == Market.IN
         if is_indian:
             chain = []
             upstox = self._get_upstox()
@@ -471,21 +505,53 @@ class MarketDataProvider:
 
     async def get_history(self, symbol: str, period: str = '1y', interval: str = '1d') -> DataResult:
         symbol = self._normalize_symbol(symbol)
+        from app.core.instrument_resolver import resolve_instrument
+        res = resolve_instrument(symbol)
+
         chain = self._get_chain(symbol, "history")
         for provider in chain:
             try:
+                adj_mode = AdjustmentMode.UNVERIFIED.value
                 if provider == "twelvedata":
+                    # TwelveData /time_series sends `adjust=splits` for daily/weekly/monthly
+                    # bars (1d/1wk/1mo -> SPLIT_ADJUSTED), whereas intraday and unrecognized
+                    # intervals are NOT split-adjusted per TwelveData docs and remain UNVERIFIED.
+                    from app.data.adapters.twelvedata import TwelveDataAdapter
+                    adj_mode = TwelveDataAdapter.adjustment_mode_for_interval(interval)
                     data = await self._twelve.get_ohlcv(symbol, period=period, interval=interval)
+                    if isinstance(data, dict) and data.get("adjustment_mode"):
+                        raw_adj = str(data["adjustment_mode"])
+                        if raw_adj in {m.value for m in AdjustmentMode}:
+                            adj_mode = raw_adj
                 elif provider == "nse":
+                    adj_mode = AdjustmentMode.RAW_EXCHANGE.value
                     data = await self._nse.get_ohlcv(symbol, period=period)
                 elif provider == "upstox":
+                    adj_mode = AdjustmentMode.RAW_EXCHANGE.value
                     upstox = self._get_upstox()
                     data = await upstox.get_ohlcv(symbol, period=period, interval=interval) if upstox else None
                 else:
                     data = None
 
-                df = normalize_ohlcv(data, provider)
+                df = normalize_ohlcv(data, source=provider, adjustment_mode=adj_mode)
                 if df is not None and not df.empty:
+                    # Enforce corporate action discontinuity filtering (e.g. Tata Motors demerger quarantine)
+                    if res and res.corporate_action and res.corporate_action.discontinuity_window_start and res.corporate_action.discontinuity_window_end:
+                        q_start = pd.Timestamp(res.corporate_action.discontinuity_window_start, tz="UTC")
+                        q_end = pd.Timestamp(res.corporate_action.discontinuity_window_end + " 23:59:59", tz="UTC")
+                        in_window = (df.index >= q_start) & (df.index <= q_end)
+                        if in_window.any():
+                            logger.info(
+                                "demerger_quarantine_filtered",
+                                symbol=symbol,
+                                quarantined_bars=int(in_window.sum()),
+                                start=str(q_start),
+                                end=str(q_end),
+                            )
+                            df = df[~in_window]
+                            if df.empty:
+                                continue
+
                     return DataResult(df, DataStatus.SUCCESS, provider)
             except Exception as e:
                 logger.warning("history_provider_failed", provider=provider, symbol=symbol, error=str(e))
