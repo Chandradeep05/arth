@@ -33,12 +33,30 @@ All seven M2 Exit Criteria findings were remediated in structured commits on `fi
 3. `083d865` — `fix(pit): add point-in-time cutoffs, OHLCV diagnostics, and discontinuity continuity`
 4. `b6d51f6` — `fix(ml): enforce historical-live 100-bar warmup, schema, and dtype parity`
 5. `d741841` — `fix(ml): preserve explicit pb_ratio NaN assertion in build_features`
+6. `3cdff13` — `docs(stage2): add M2 exit remediation verification report`
+7. `4775f31` — `fix(data): enforce adjustment policy across ML, risk, research, and API consumers` (Phase 1)
+8. `6d201b1` — `fix(pit): enforce point-in-time cutoffs across data, engines, and RAG` (Phase 2)
+9. `772f0f9` — `fix(data): preserve and reconcile OHLCV normalization diagnostics` (Phase 3)
+10. `ec9e6ee` — `fix(continuity): enforce structural corporate-action segmentation without bypass` (Phase 4)
+11. `449c490` — `fix(ui): distinguish unknown and extended-hours market states in DataFreshness` (Phase 5)
+12. `47f4708` — `fix(continuity): prevent SPLIT_ADJUSTED IID noise false positives while keeping structural demerger breaks` (Phase 4/full-suite regression fix)
 
 ---
 
 ## 3. Changed Files
 
 - **Calendar & Status:** `backend/app/core/market_calendar.py`, `backend/app/core/exchange_calendar.py`, `backend/app/core/upstox_calendar.py` (new)
-- **Adjustment, Cache & Diagnostics:** `backend/app/data/market_data_provider.py`, `backend/app/data/cache.py`, `backend/app/api/v1/market.py`, `backend/app/engines/risk/engine.py`
-- **PIT, Corporate Actions & ML Parity:** `backend/app/core/pit.py` (new), `backend/app/core/instrument_resolver.py`, `backend/app/engines/sentiment/engine.py`, `backend/app/engines/prediction/feature_engineering.py`, `backend/app/engines/prediction/backtester.py`, `backend/app/engines/prediction/model.py`
-- **Test Suites:** `backend/tests/test_exchange_calendar_and_symbols.py`, `backend/tests/test_m2_calendar_and_status.py` (new), `backend/tests/test_m2_adjustment_policy.py` (new), `backend/tests/test_m2_pit_diagnostics_and_ca.py` (new), `backend/tests/test_m2_warmup_parity.py` (new)
+- **Adjustment, Cache & Diagnostics:** `backend/app/data/market_data_provider.py`, `backend/app/data/cache.py`, `backend/app/api/v1/market.py`, `backend/app/api/v1/prediction.py`, `backend/app/models/schemas/market.py`, `backend/app/engines/risk/engine.py`, `backend/app/engines/research/engine.py`
+- **PIT, Corporate Actions & ML Parity:** `backend/app/core/pit.py` (new), `backend/app/core/instrument_resolver.py`, `backend/app/engines/sentiment/engine.py`, `backend/app/engines/rag/retriever.py`, `backend/app/engines/prediction/feature_engineering.py`, `backend/app/engines/prediction/backtester.py`, `backend/app/engines/prediction/model.py`
+- **Frontend UI Hygiene:** `frontend/src/components/shared/DataFreshness.tsx`, `frontend/src/components/shared/dataFreshnessUtils.ts` (new), `frontend/src/components/shared/dataFreshnessUtils.test.mjs` (new)
+- **Test Suites:** `backend/tests/test_exchange_calendar_and_symbols.py`, `backend/tests/test_m2_calendar_and_status.py` (new), `backend/tests/test_m2_adjustment_policy.py` (new), `backend/tests/test_m2_pit_diagnostics_and_ca.py` (new), `backend/tests/test_m2_warmup_parity.py` (new), `backend/tests/test_m25_data_foundation.py`, `backend/tests/test_v32_hardening.py`
+
+---
+
+## 4. Adversarial Audit Remediation Cycle Summary (Phases 1–5)
+
+- **Phase 1 — Adjustment Policy Propagation:** Closed unattributed/mixed-mode bypasses across `MarketDataProvider.get_history()`, `CacheManager.indicators_key()`, `/api/v1/market/ohlcv` & `/indicators`, `RiskEngine`, `ResearchEngine`, `FeatureEngineer`, `PredictionModel`, `Backtester`, and `/api/v1/prediction` (`abstained` / `reason_code`). Verified independent auditor `PASS`.
+- **Phase 2 — Point-in-Time (PIT) Enforcement:** Rejected 8-digit compact numeric dates and pre-2000/out-of-range epochs cleanly in `parse_pit_timestamp()`; removed `period`/`period_end` shortcuts and checked nested `metrics` timestamps in `enforce_fundamentals_cutoff()`; pre-validated cutoffs across `MarketDataProvider`; propagated `information_cutoff` and isolated caches through `MarketDataProvider.get_company_info()`, `RiskEngine`, `PredictionModel`, `Backtester`, `SentimentEngine`, `ResearchEngine`, and `RAGRetriever`. Verified independent auditor `PASS`.
+- **Phase 3 — OHLCV Diagnostics Reconciliation:** Fixed mixed-type timestamp parsing (eliminating 1970 nanosecond coercion & Pandas warnings), reconciled `OHLCVNormalizationDiagnostics` across normalization -> PIT cutoff -> corporate-action quarantine -> discontinuity detection (`normalized_dropped_rows + pit_dropped_future_bars + quarantined_bars == dropped_rows`), preserved bounded diagnostics in `/ohlcv` Redis cache, `RiskEngine`, `ResearchEngine`, `FeatureEngineer`, `PredictionModel`, and `Backtester`. Verified independent auditor `PASS`.
+- **Phase 4 — Corporate-Action Continuity:** Removed the `> 5` unattributed continuity bypass, enforced sub-second inclusive quarantine window bounds, handled unadjusted demergers inside `SPLIT_ADJUSTED` series with structural isolation safeguards, added overnight/regime-persistent bonus step discontinuity detection, and synchronized `adjustment_mode` + defensive quarantine before segmentation in `FeatureEngineer`. Verified independent auditor `PASS`.
+- **Phase 5 — Frontend Market-Status Hygiene:** Extracted pure badge resolution in `frontend/src/components/shared/dataFreshnessUtils.ts` and updated `DataFreshness.tsx` so `UNKNOWN` renders neutral non-green styling and `PRE_MARKET`/`POST_MARKET` render cautionary non-open styling while `isStale=true` stays visibly stale and `OPEN`+fresh stays positive green. Verified `node --test`, `npx tsc --noEmit`, scoped `eslint`, and independent auditor `PASS`.
