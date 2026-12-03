@@ -40,6 +40,7 @@ All seven M2 Exit Criteria findings were remediated in structured commits on `fi
 10. `ec9e6ee` — `fix(continuity): enforce structural corporate-action segmentation without bypass` (Phase 4)
 11. `449c490` — `fix(ui): distinguish unknown and extended-hours market states in DataFreshness` (Phase 5)
 12. `47f4708` — `fix(continuity): prevent SPLIT_ADJUSTED IID noise false positives while keeping structural demerger breaks` (Phase 4/full-suite regression fix)
+13. `6ab895c` — `fix(continuity): gate structural continuity checks on series baseline stability` (200-seed IID noise hardening)
 
 ---
 
