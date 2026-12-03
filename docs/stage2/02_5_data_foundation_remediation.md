@@ -1,9 +1,10 @@
 # ARTH — Milestone M2.5 Data Foundation & M1 Indicator Patch Remediation Report
 
-**Document Version:** 1.0.0  
-**Status:** Complete — Local Verification Passed  
-**Branch:** `feature/stage2-m1-canonical-indicators`  
-**Base Commit:** `3c9aed6` on `main`  
+**Document Version:** 2.0.0
+**Status:** Complete — Local Verification & Adversarial Audit Passed
+**Branch:** `stage-2`
+**Base Commit:** `3c9aed6` on `main`
+**Integration Commit Baseline:** `403fe3a` on `stage-2`
 **Date:** 15 November 2026  
 **Auditor / Implementer:** Antigravity AI Engineering  
 
@@ -62,11 +63,12 @@ All remediations were completed strictly within local branch `feature/stage2-m1-
   - Enforced timezone conversions prior to date extraction (`TZ_IST` for NSE, `TZ_ET` for NYSE).
 
 ### 2.5 M2.5.5 — Provider Historical Adjustment Audit
-- **Finding:** TwelveData `/time_series` defaults to `splits` adjustment when `adjust` is omitted, while Upstox `/v3/historical-candle` returns raw exchange candles (`RAW`). Mixing adjusted and unadjusted candles creates false signals.
+- **Finding:** TwelveData `/time_series` supports `adjust` in `{all, splits, dividends, none}` with documented default `splits`, and per TwelveData documentation daily (`1day`), weekly (`1week`), and monthly (`1month`) prices are adjusted for splits while intraday prices are unadjusted. Previously, the adapter did not send `adjust` explicitly and `MarketDataProvider` applied a blanket mode across all intervals. Meanwhile, NSE official CM equity history and Upstox `/v3/historical-candle` provide no adjustment toggle on historical candle fetches.
 - **Remediation:**
-  - Verified Upstox v3 candle API has no adjustment parameter.
-  - Standardized `normalize_ohlcv` to accept and record explicit `adjustment_mode` in `df.attrs['adjustment_mode']` (e.g. `SPLIT_ADJUSTED`, `RAW_EXCHANGE`).
-  - Preserved metadata throughout the pipeline for downstream model awareness.
+  - Updated `TwelveDataAdapter.get_ohlcv` (`backend/app/data/adapters/twelvedata.py`) to explicitly send `adjust="splits"` for supported split-adjusted intervals (`1d`/`1day`, `1wk`/`1week`, `1mo`/`1month`), while omitting `adjust` for intraday (`1m`, `5m`, `15m`, `1h`) and unrecognized intervals.
+  - Updated `MarketDataProvider.get_history` (`backend/app/data/market_data_provider.py`) to assign `AdjustmentMode.SPLIT_ADJUSTED` strictly for TwelveData daily/weekly/monthly intervals and `AdjustmentMode.UNVERIFIED` for TwelveData intraday or unrecognized intervals (never assigning `SPLIT_ADJUSTED` to intraday data without evidence, and never classifying absent metadata as `RAW_EXCHANGE`).
+  - Standardized `normalize_ohlcv` to accept and record explicit `adjustment_mode` in `df.attrs['adjustment_mode']` (`RAW_EXCHANGE`, `SPLIT_ADJUSTED`, `DIVIDEND_SPLIT_ADJUSTED`, `UNVERIFIED`).
+  - Preserved metadata throughout the pipeline for downstream model awareness and segregated cache keys via `CacheManager.ohlcv_key`.
 
 ### 2.6 M2.5.6 — Index Resolution & Provider Support
 - **Finding:** The system did not distinguish between valid symbol syntax, resolvable symbols, and provider-supported feeds. Direct index feeds for `^GSPC` on TwelveData fail on the free tier.
