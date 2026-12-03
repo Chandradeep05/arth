@@ -589,6 +589,15 @@ def detect_unexplained_price_discontinuities(
     idx = df.index
     n_rows = len(df)
     moderate_min_log = min(0.15, log_return_threshold)
+    series_abs_moves = [
+        abs(math.log(float(closes.iloc[k]) / float(closes.iloc[k - 1])))
+        for k in range(1, n_rows)
+        if float(closes.iloc[k]) > 0
+        and float(closes.iloc[k - 1]) > 0
+        and not math.isnan(float(closes.iloc[k]))
+        and not math.isnan(float(closes.iloc[k - 1]))
+    ]
+    series_median_move = float(pd.Series(series_abs_moves).median()) if series_abs_moves else 0.0
 
     for i in range(1, n_rows):
         c_prev = float(closes.iloc[i - 1])
@@ -674,10 +683,12 @@ def detect_unexplained_price_discontinuities(
             )
         elif abs_lr >= log_return_threshold:
             if adj_str in ("SPLIT_ADJUSTED", "DIVIDEND_SPLIT_ADJUSTED"):
-                # Require structural isolation (not chaotic IID/bar-to-bar noise where pre/post steps
-                # oscillate just as wildly as the candidate bar) before splitting an adjusted feed.
+                # Require structural isolation (non-chaotic baseline volatility <= 15% median move
+                # and isolated step relative to surrounding bars) before splitting an adjusted feed.
                 structurally_isolated = (
-                    (pre_median_move <= 0.0 or abs_lr >= 2.5 * pre_median_move)
+                    series_median_move <= 0.15
+                    and pre_median_move <= 0.15
+                    and (pre_median_move <= 0.0 or abs_lr >= 2.5 * pre_median_move)
                     and (len(post_slice) < 2 or post_median_move <= 0.45 * abs_lr)
                 )
                 is_structural_demerger = structurally_isolated and (
@@ -743,7 +754,9 @@ def detect_unexplained_price_discontinuities(
             # Moderate discontinuity zone (15%..30%): catch bonus/rights step discontinuities
             # without tripping normal volatile swings or mean-reverting shocks.
             isolated_step = (
-                overnight_gap_ok
+                series_median_move <= 0.12
+                and pre_median_move <= 0.12
+                and overnight_gap_ok
                 and abs_lr >= max(moderate_min_log, 3.5 * pre_median_move)
                 and post_median_move <= 0.45 * abs_lr
             )
