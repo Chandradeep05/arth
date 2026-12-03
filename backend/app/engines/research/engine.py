@@ -87,6 +87,19 @@ class ResearchEngine:
         indicators = compute_indicators(bars) if (bars and isinstance(bars, list)) else None
         return indicators, adj_mode
 
+    @staticmethod
+    def _extract_ohlcv_diagnostics(history_result: Any) -> Optional[Dict[str, Any]]:
+        """Extract bounded OHLCV normalization/quarantine/PIT diagnostics from history result."""
+        if not history_result or not history_result.available or history_result.data is None:
+            return None
+        from app.data.market_data_provider import summarize_ohlcv_diagnostics
+
+        data = history_result.data
+        raw_diag = getattr(history_result, "diagnostics", None)
+        if raw_diag is None and hasattr(data, "attrs") and isinstance(data.attrs, dict):
+            raw_diag = data.attrs.get("normalization_diagnostics")
+        return summarize_ohlcv_diagnostics(raw_diag)
+
     async def _fetch_pit_market_context(
         self,
         symbol: str,
@@ -98,7 +111,7 @@ class ResearchEngine:
             enforce_ohlcv_cutoff,
             parse_pit_timestamp,
         )
-        from app.data.market_data_provider import DataResult
+        from app.data.market_data_provider import DataResult, reconcile_ohlcv_diagnostics_summary
 
         cutoff_utc = (
             parse_pit_timestamp(information_cutoff, require_tz=True)
@@ -129,13 +142,30 @@ class ResearchEngine:
             except TypeError:
                 history_result = await self._data.get_history(symbol, period="3mo", interval="1d")
             if history_result.available and isinstance(history_result.data, pd.DataFrame) and not history_result.data.empty:
+                raw_diag = getattr(history_result, "diagnostics", None) or (
+                    history_result.data.attrs.get("normalization_diagnostics")
+                    if isinstance(getattr(history_result.data, "attrs", None), dict)
+                    else None
+                )
+                pre_pit_len = len(history_result.data)
                 cutoff_df = enforce_ohlcv_cutoff(history_result.data, symbol, cutoff_utc, interval="1d")
+                pit_dropped = max(0, pre_pit_len - len(cutoff_df))
+                diag_summary = (
+                    reconcile_ohlcv_diagnostics_summary(
+                        raw_diag, len(cutoff_df), pit_dropped_future_bars=pit_dropped
+                    )
+                    if raw_diag is not None
+                    else None
+                )
+                if diag_summary is not None:
+                    cutoff_df.attrs["normalization_diagnostics"] = diag_summary
                 history_result = DataResult(
                     cutoff_df,
                     history_result.status,
                     history_result.source,
                     history_result.reason,
                     adjustment_mode=getattr(history_result, "adjustment_mode", None),
+                    diagnostics=diag_summary,
                 )
         else:
             history_result = await self._data.get_history(symbol, period="3mo", interval="1d")
@@ -168,6 +198,7 @@ class ResearchEngine:
 
         metrics = company_info.get("metrics", {})
         indicators, ohlcv_adj_mode = self._extract_indicators_with_metadata(history_result)
+        ohlcv_diag = self._extract_ohlcv_diagnostics(history_result)
 
         # Step 3: Build prompt with real data
         if depth == "quick":
@@ -205,6 +236,7 @@ class ResearchEngine:
             "metrics": metrics,
             "indicators": indicators,
             "ohlcv_adjustment_mode": ohlcv_adj_mode,
+            "data_quality_diagnostics": ohlcv_diag,
             "disclaimer": (
                 "⚠ This is AI-generated analysis for informational purposes only. "
                 "This is NOT financial advice. Always consult a qualified financial advisor."
@@ -315,6 +347,7 @@ class ResearchEngine:
 
         metrics = company_info.get("metrics", {})
         indicators, ohlcv_adj_mode = self._extract_indicators_with_metadata(history_result)
+        ohlcv_diag = self._extract_ohlcv_diagnostics(history_result)
 
         # Step 3: Retrieve RAG context (enforcing PIT cutoff on chunk timestamps)
         if cutoff_iso is not None:
@@ -376,6 +409,7 @@ class ResearchEngine:
             "metrics": metrics,
             "indicators": indicators,
             "ohlcv_adjustment_mode": ohlcv_adj_mode,
+            "data_quality_diagnostics": ohlcv_diag,
             "disclaimer": (
                 "⚠ This is AI-generated analysis for informational purposes only. "
                 "This is NOT financial advice. Always consult a qualified financial advisor."

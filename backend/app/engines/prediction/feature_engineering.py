@@ -49,6 +49,8 @@ class FeatureEngineer:
         self._last_build_adjustment_mode: Dict[str, str] = {}
         self._last_live_adjustment_mode: Dict[str, str] = {}
         self._last_live_bar_meta: Dict[str, Dict[str, Any]] = {}
+        self._last_build_diagnostics: Dict[str, Dict[str, Any]] = {}
+        self._last_live_diagnostics: Dict[str, Dict[str, Any]] = {}
 
     FEATURE_NAMES_V1 = [
         "return_1d", "return_5d", "return_20d",
@@ -130,6 +132,7 @@ class FeatureEngineer:
         from app.data.market_data_provider import (
             AdjustmentMode,
             ensure_consistent_adjustment_mode,
+            summarize_ohlcv_diagnostics,
             sync_adjustment_mode_attr,
         )
 
@@ -211,6 +214,13 @@ class FeatureEngineer:
         X.attrs["feature_version"] = self.ACTIVE_FEATURE_VERSION
         X.attrs["min_warmup_bars"] = self.MIN_WARMUP_BARS
         X.attrs["adjustment_mode"] = verified_adj.value
+        raw_diag = getattr(history_result, "diagnostics", None) or (
+            hist.attrs.get("normalization_diagnostics") if isinstance(getattr(hist, "attrs", None), dict) else None
+        )
+        diag_summary = summarize_ohlcv_diagnostics(raw_diag)
+        if diag_summary is not None:
+            X.attrs["normalization_diagnostics"] = diag_summary
+            self._last_build_diagnostics[symbol.upper()] = diag_summary
         self._last_build_adjustment_mode[symbol.upper()] = verified_adj.value
 
         return X, y
@@ -235,6 +245,7 @@ class FeatureEngineer:
         from app.core.pit import enforce_ohlcv_cutoff
         from app.data.market_data_provider import (
             ensure_consistent_adjustment_mode,
+            summarize_ohlcv_diagnostics,
             sync_adjustment_mode_attr,
         )
 
@@ -334,6 +345,12 @@ class FeatureEngineer:
             "close": float(latest_seg["Close"].iloc[-1]),
             "timestamp": last_idx.isoformat() if hasattr(last_idx, "isoformat") else str(last_idx),
         }
+        raw_live_diag = getattr(history_result, "diagnostics", None) or (
+            hist.attrs.get("normalization_diagnostics") if isinstance(getattr(hist, "attrs", None), dict) else None
+        )
+        live_diag_summary = summarize_ohlcv_diagnostics(raw_live_diag)
+        if live_diag_summary is not None:
+            self._last_live_diagnostics[symbol.upper()] = live_diag_summary
 
         return features
 
@@ -355,6 +372,8 @@ class FeatureEngineer:
         frame.attrs["min_warmup_bars"] = self.MIN_WARMUP_BARS
         if symbol.upper() in self._last_live_adjustment_mode:
             frame.attrs["adjustment_mode"] = self._last_live_adjustment_mode[symbol.upper()]
+        if symbol.upper() in self._last_live_diagnostics:
+            frame.attrs["normalization_diagnostics"] = self._last_live_diagnostics[symbol.upper()]
         return frame
 
     # ── Technical indicator helpers ──

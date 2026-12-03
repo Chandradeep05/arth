@@ -572,6 +572,223 @@ def test_normalize_ohlcv_with_diagnostics_captures_all_anomaly_categories():
     pd.testing.assert_frame_equal(df, legacy)
 
 
+def test_normalize_ohlcv_mixed_timestamps_rejects_compact_dates_and_avoids_1970_coercion():
+    raw_rows = [
+        {"date": "bad-date", "open": 100, "high": 105, "low": 95, "close": 102, "volume": 100},
+        {"date": 1736899200, "open": 101, "high": 106, "low": 96, "close": 103, "volume": 200},      # 2025-01-15 UTC (s)
+        {"date": "2025-01-16", "open": 102, "high": 107, "low": 97, "close": 104, "volume": 300},    # ISO date
+        {"date": 1737072000000, "open": 103, "high": 108, "low": 98, "close": 105, "volume": 400},   # 2025-01-17 UTC (ms)
+        {"date": "20260115", "open": 104, "high": 109, "low": 99, "close": 106, "volume": 500},      # 8-digit compact date -> reject
+        {"date": 20260115, "open": 105, "high": 110, "low": 100, "close": 107, "volume": 600},       # 8-digit int -> reject
+        {"date": "1737158400", "open": 106, "high": 111, "low": 101, "close": 108, "volume": 700},   # 2025-01-18 UTC numeric str
+    ]
+    df, diag = normalize_ohlcv_with_diagnostics(raw_rows, source="twelvedata", adjustment_mode=AdjustmentMode.SPLIT_ADJUSTED.value)
+    assert df is not None
+    assert diag.input_rows == 7
+    assert diag.invalid_timestamps == 3
+    assert diag.valid_rows == 4
+    assert diag.dropped_rows == 3
+    assert list(df.index.strftime("%Y-%m-%d")) == ["2025-01-15", "2025-01-16", "2025-01-17", "2025-01-18"]
+    # Strictly no 1970 nanosecond coercion!
+    assert df.index.min().year == 2025
+
+
+@pytest.mark.asyncio
+async def test_market_data_get_history_reconciles_pit_and_ca_diagnostics():
+    # Payload with 1 bad timestamp, 1 bad price, pre-quarantine valid bars, 3 demerger quarantine bars, and 2 future PIT bars
+    raw_rows = [
+        {"date": "bad-date", "open": 100, "high": 105, "low": 95, "close": 101, "volume": 1000},
+        {"date": "2025-08-25", "open": -1, "high": 105, "low": 95, "close": 101, "volume": 1000},
+        {"date": "2025-08-26", "open": 700, "high": 705, "low": 695, "close": 702, "volume": 1000},
+        {"date": "2025-08-27", "open": 701, "high": 706, "low": 696, "close": 703, "volume": 1000},
+        # Demerger quarantine window bars for TMPV.NS (2025-09-01 .. 2025-11-30)
+        {"date": "2025-10-22", "open": 702, "high": 708, "low": 698, "close": 704, "volume": 1000},
+        {"date": "2025-10-23", "open": 703, "high": 709, "low": 699, "close": 705, "volume": 1000},
+        {"date": "2025-10-24", "open": 400, "high": 405, "low": 395, "close": 402, "volume": 1000},
+        # Post-quarantine + future relative to 2025-12-03 cutoff
+        {"date": "2025-12-02", "open": 402, "high": 408, "low": 398, "close": 405, "volume": 1000},
+        {"date": "2025-12-04", "open": 406, "high": 410, "low": 401, "close": 408, "volume": 1000},
+        {"date": "2025-12-05", "open": 409, "high": 412, "low": 404, "close": 411, "volume": 1000},
+    ]
+    cutoff = datetime(2025, 12, 3, 22, 0, tzinfo=timezone.utc)
+
+    mdp = MarketDataProvider()
+    mdp._nse = MagicMock()
+    mdp._nse.get_ohlcv = AsyncMock(return_value=raw_rows)
+    mdp._get_upstox = MagicMock(return_value=None)
+
+    with patch.object(mdp, "_get_chain", return_value=["nse"]):
+        res = await mdp.get_history("TMPV.NS", period="1y", interval="1d", information_cutoff=cutoff)
+
+    assert res.available is True
+    diag = res.diagnostics
+    assert diag.input_rows == 10
+    assert diag.normalized_dropped_rows == 2
+    assert diag.pit_dropped_future_bars == 2
+    assert diag.quarantined_bars == 3
+    assert diag.valid_rows == len(res.data) == 3
+    assert diag.dropped_rows == 7
+    assert diag.valid_rows + diag.dropped_rows == diag.input_rows
+    assert diag.normalized_dropped_rows + diag.pit_dropped_future_bars + diag.quarantined_bars == diag.dropped_rows
+    assert diag.quarantined_windows and diag.quarantined_windows[0]["quarantined_bars"] == 3
+    assert res.data.attrs["normalization_diagnostics"]["pit_dropped_future_bars"] == 2
+    assert res.data.attrs["normalization_diagnostics"]["quarantined_bars"] == 3
+
+    # When all rows are withheld by PIT/quarantine, EMPTY_DATA returns preserved diagnostics
+    with patch.object(mdp, "_get_chain", return_value=["nse"]):
+        mdp._nse.get_ohlcv = AsyncMock(
+            return_value=[{"date": "2025-12-10", "open": 400, "high": 405, "low": 395, "close": 402, "volume": 1000}]
+        )
+        empty_res = await mdp.get_history("TMPV.NS", period="1y", interval="1d", information_cutoff=cutoff)
+    assert empty_res.status == DataStatus.EMPTY_DATA
+    assert empty_res.diagnostics is not None
+    assert empty_res.diagnostics.pit_dropped_future_bars == 1
+    assert empty_res.diagnostics.valid_rows == 0
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_preserved_across_ohlcv_api_cache_risk_research_and_ml():
+    from types import SimpleNamespace
+    import app.data.cache as cache_mod
+    from app.api.v1.market import get_ohlcv
+    from app.engines.prediction.model import PredictionModel
+    from app.engines.research.engine import ResearchEngine
+    from app.engines.risk.engine import RiskEngine
+
+    raw_rows = [
+        {"date": "bad-date", "open": 100, "high": 105, "low": 95, "close": 101, "volume": 1000},
+        *[
+            {
+                "date": d.strftime("%Y-%m-%d"),
+                "open": 100.0 + i * 0.2,
+                "high": 102.0 + i * 0.2,
+                "low": 99.0 + i * 0.2,
+                "close": 100.5 + i * 0.2,
+                "volume": 5000 + i * 10,
+            }
+            for i, d in enumerate(pd.date_range("2025-01-02", periods=220, freq="B"))
+        ],
+    ]
+    df_norm, diag = normalize_ohlcv_with_diagnostics(raw_rows, source="twelvedata", adjustment_mode=AdjustmentMode.SPLIT_ADJUSTED.value)
+    assert diag.dropped_rows == 1
+
+    cache_mod._memory_cache.clear()
+    try:
+        # 1. API /ohlcv cold fetch & cache hit preserve diagnostics
+        stored_cache = {}
+        mock_settings = MagicMock()
+        mock_settings.redis_cache_ttl_indicators = 300
+
+        async def _fake_get(k):
+            val = stored_cache.get(k)
+            return dict(val) if val else None
+
+        async def _fake_set(k, v, ttl=300):
+            stored_cache[k] = dict(v)
+            return True
+
+        hist_res = DataResult(df_norm, DataStatus.SUCCESS, "twelvedata", adjustment_mode="SPLIT_ADJUSTED", diagnostics=diag)
+        with patch("app.api.v1.market.CacheManager.get", side_effect=_fake_get), \
+             patch("app.api.v1.market.CacheManager.set", side_effect=_fake_set), \
+             patch("app.api.v1.market.market_data.get_history", AsyncMock(return_value=hist_res)), \
+             patch("app.api.v1.market.market_data.get_history_cache_identity", return_value=("twelvedata", "SPLIT_ADJUSTED")):
+            cold_resp = await get_ohlcv(symbol="DIAG_TEST", period="6mo", interval="1d", redis=None, settings=mock_settings)
+            cached_resp = await get_ohlcv(symbol="DIAG_TEST", period="6mo", interval="1d", redis=None, settings=mock_settings)
+
+        assert cold_resp.diagnostics is not None
+        assert cold_resp.diagnostics["dropped_rows"] == 1
+        assert cold_resp.diagnostics["invalid_timestamps"] == 1
+        assert cached_resp.freshness.cache_hit is True
+        assert cached_resp.diagnostics is not None
+        assert cached_resp.diagnostics["dropped_rows"] == 1
+
+        # 2. RiskEngine propagates diagnostics through Redis cache and surfaces anomaly visibility
+        risk_mem_cache = {}
+
+        class _FakeRedis:
+            async def get(self, k):
+                return risk_mem_cache.get(k)
+
+            async def setex(self, k, ttl, v):
+                risk_mem_cache[k] = v
+                return True
+
+        mock_data = MagicMock()
+        mock_data.get_history_cache_identity = MagicMock(return_value=("twelvedata", "SPLIT_ADJUSTED"))
+        mock_data.get_company_info = AsyncMock(return_value=DataResult({"name": "Diag Corp", "metrics": {"pe_ratio": 25.0}}, DataStatus.SUCCESS, "finnhub"))
+        mock_data.get_history = AsyncMock(return_value=hist_res)
+
+        re_risk = RiskEngine()
+        re_risk._data = mock_data
+        with patch("app.dependencies.get_redis", AsyncMock(return_value=_FakeRedis())):
+            risk_cold = await re_risk.compute_risk("DIAG_TEST")
+            risk_cached = await re_risk.compute_risk("DIAG_TEST")
+
+        for risk_out in (risk_cold, risk_cached):
+            assert risk_out["data_quality_diagnostics"]["dropped_rows"] == 1
+            vol_dim = next(d for d in risk_out["dimensions"] if d["dimension"] == "volatility")
+            assert any("OHLCV anomalies/quarantine detected" in f for f in vol_dim["factors"])
+
+        # 3. ResearchEngine exposes data_quality_diagnostics
+        mock_data.get_source_label = MagicMock(return_value="TwelveData + Finnhub")
+        mock_llm = MagicMock()
+        mock_llm.generate = AsyncMock(return_value=SimpleNamespace(content="Report", provider="mock", model="mock", tokens_used=10, latency_ms=2.0))
+        re_res = ResearchEngine()
+        re_res._data = mock_data
+        re_res._llm = mock_llm
+        rep = await re_res.generate_report("DIAG_TEST", depth="standard")
+        assert rep["data_quality_diagnostics"]["dropped_rows"] == 1
+
+        # 4. FeatureEngineer, PredictionModel, Backtester preserve bounded diagnostics
+        fe = FeatureEngineer()
+        with patch("app.engines.prediction.feature_engineering.market_data.get_history", AsyncMock(return_value=hist_res)):
+            X, _y = await fe.build_features("DIAG_TEST", period="2y")
+            live_frame = await fe.build_live_feature_frame("DIAG_TEST", expected_adjustment_mode="SPLIT_ADJUSTED")
+        assert X.attrs["normalization_diagnostics"]["dropped_rows"] == 1
+        assert live_frame.attrs["normalization_diagnostics"]["dropped_rows"] == 1
+
+        mock_xgb = MagicMock()
+        mock_reg = MagicMock()
+        mock_reg.predict.side_effect = lambda arr: np.full(len(arr), 0.01)
+        mock_xgb.XGBRegressor.return_value = mock_reg
+        pm = PredictionModel()
+        with patch.dict("sys.modules", {"xgboost": mock_xgb}), \
+             patch("app.engines.prediction.feature_engineering.market_data.get_history", AsyncMock(return_value=hist_res)), \
+             patch("app.data.market_data_provider.market_data.get_quote", AsyncMock(return_value=DataResult({"price": 130.0}, DataStatus.SUCCESS, "twelvedata"))):
+            fc = await pm.forecast("DIAG_TEST")
+        assert not fc.get("error")
+        assert fc["model_info"]["data_quality_diagnostics"]["dropped_rows"] == 1
+
+        bt = Backtester()
+        with patch.dict("sys.modules", {"xgboost": mock_xgb}), \
+             patch("app.engines.prediction.feature_engineering.market_data.get_history", AsyncMock(return_value=hist_res)), \
+             patch.object(bt, "_save_result"):
+            bt_res = await bt.run_backtest("DIAG_TEST", lookback_days=20)
+        assert not bt_res.get("error")
+        assert bt_res["data_quality_diagnostics"]["dropped_rows"] == 1
+
+        # 5. All-dropped normalization reconciles normalized_dropped_rows == dropped_rows
+        bad_only_df, bad_only_diag = normalize_ohlcv_with_diagnostics(
+            [{"date": "2025-01-02", "open": -1, "high": 5, "low": 1, "close": -5, "volume": 10}],
+            source="twelvedata",
+            adjustment_mode="SPLIT_ADJUSTED",
+        )
+        assert bad_only_df is None
+        assert bad_only_diag.normalized_dropped_rows == bad_only_diag.dropped_rows == 1
+
+        # 6. ResearchEngine & RiskEngine reconcile DataResult.diagnostics non-mutatingly under PIT cutoff
+        mock_data.get_company_info = AsyncMock(
+            return_value=DataResult({"name": "Diag Corp", "filed_at": "2025-01-01T00:00:00Z", "metrics": {"pe_ratio": 25.0}}, DataStatus.SUCCESS, "finnhub")
+        )
+        pit_cutoff = datetime(2025, 6, 15, 22, 0, tzinfo=timezone.utc)
+        rep_pit = await re_res.generate_report("DIAG_TEST", depth="standard", information_cutoff=pit_cutoff)
+        assert rep_pit["data_quality_diagnostics"]["pit_dropped_future_bars"] > 0
+        assert rep_pit["data_quality_diagnostics"]["valid_rows"] < diag.valid_rows
+        assert diag.pit_dropped_future_bars == 0  # original DataResult.diagnostics never mutated
+    finally:
+        cache_mod._memory_cache.clear()
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Finding 6: Corporate Action Quarantine & Cross-Window Continuity
 # ─────────────────────────────────────────────────────────────────────────────

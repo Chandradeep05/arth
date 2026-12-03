@@ -135,7 +135,11 @@ class RiskEngine:
             return result.data if result.available else None
 
         async def _fetch_ohlcv(symbol, period="3mo", interval="1d", **kw):
-            from app.data.market_data_provider import AdjustmentMode
+            from app.data.market_data_provider import (
+                AdjustmentMode,
+                reconcile_ohlcv_diagnostics_summary,
+                summarize_ohlcv_diagnostics,
+            )
             if cutoff_utc is not None:
                 try:
                     result = await self._data.get_history(
@@ -148,8 +152,14 @@ class RiskEngine:
             if not result.available or result.data is None:
                 return None
             df = result.data
+            raw_diag = getattr(result, "diagnostics", None) or (
+                df.attrs.get("normalization_diagnostics") if isinstance(getattr(df, "attrs", None), dict) else None
+            )
+            pit_dropped = 0
             if cutoff_utc is not None and isinstance(df, pd.DataFrame) and not df.empty:
+                pre_pit_len = len(df)
                 df = enforce_ohlcv_cutoff(df, symbol, cutoff_utc, interval=interval)
+                pit_dropped = max(0, pre_pit_len - len(df))
                 if df is None or df.empty:
                     return None
             raw_res_adj = getattr(result, "adjustment_mode", None)
@@ -160,6 +170,13 @@ class RiskEngine:
             actual_src = getattr(result, "source", None)
             if not isinstance(actual_src, str) or not actual_src:
                 actual_src = primary_provider or "unknown"
+            diag_summary = (
+                reconcile_ohlcv_diagnostics_summary(
+                    raw_diag, len(df), pit_dropped_future_bars=pit_dropped
+                )
+                if raw_diag is not None and cutoff_utc is not None
+                else summarize_ohlcv_diagnostics(raw_diag)
+            )
             # Serialize DataFrame to cache-safe canonical dict-of-records matching OHLCVBar
             if isinstance(df, pd.DataFrame) and not df.empty:
                 bars = []
@@ -177,6 +194,8 @@ class RiskEngine:
                     "_source": actual_src,
                     "_adjustment_mode": actual_adj,
                 }
+                if diag_summary is not None:
+                    payload["_diagnostics"] = diag_summary
                 if expected_ohlcv_key is not None and cache is not None:
                     actual_key = cache.ohlcv_key(
                         symbol,
@@ -209,15 +228,17 @@ class RiskEngine:
             company = await _fetch_company(symbol)
             ohlcv_result = await _fetch_ohlcv(symbol, period="3mo", interval="1d")
 
-        # Unwrap OHLCV from cache format → reconstruct DataFrame preserving provenance
+        # Unwrap OHLCV from cache format → reconstruct DataFrame preserving provenance & diagnostics
         from app.data.market_data_provider import (
             AdjustmentMode,
             ensure_consistent_adjustment_mode,
             normalize_ohlcv,
+            summarize_ohlcv_diagnostics,
             sync_adjustment_mode_attr,
         )
         ohlcv = None
         prov_adj = AdjustmentMode.UNVERIFIED.value
+        ohlcv_diag = None
         if isinstance(ohlcv_result, dict):
             ohlcv_result.pop("_cache_hit", None)
             ohlcv_result.pop("_cached_at", None)
@@ -225,15 +246,25 @@ class RiskEngine:
             cache_source_meta = ohlcv_result.pop("_cache_source", None)
             prov_source = ohlcv_result.pop("_source", None) or cache_source_meta or primary_provider or "cache"
             prov_adj = ohlcv_result.pop("_adjustment_mode", None) or AdjustmentMode.UNVERIFIED.value
+            ohlcv_diag = summarize_ohlcv_diagnostics(ohlcv_result.pop("_diagnostics", None))
             bars = ohlcv_result.get("bars")
             if bars and isinstance(bars, list):
                 ohlcv = normalize_ohlcv(bars, source=prov_source, adjustment_mode=prov_adj)
                 if ohlcv is not None and not ohlcv.empty:
                     prov_adj = ensure_consistent_adjustment_mode([ohlcv], allow_unverified=True).value
+                    if ohlcv_diag is not None:
+                        ohlcv.attrs["normalization_diagnostics"] = ohlcv_diag
         elif isinstance(ohlcv_result, pd.DataFrame):
+            ohlcv_diag = summarize_ohlcv_diagnostics(
+                ohlcv_result.attrs.get("normalization_diagnostics")
+                if isinstance(getattr(ohlcv_result, "attrs", None), dict)
+                else None
+            )
             ohlcv = sync_adjustment_mode_attr(ohlcv_result, AdjustmentMode.UNVERIFIED.value)
             if not ohlcv.empty:
                 prov_adj = ensure_consistent_adjustment_mode([ohlcv], allow_unverified=True).value
+                if ohlcv_diag is not None:
+                    ohlcv.attrs["normalization_diagnostics"] = ohlcv_diag
 
         # Clean cache metadata from company
         if company:
@@ -297,11 +328,22 @@ class RiskEngine:
 
         if ohlcv is not None and prov_adj == "UNVERIFIED":
             vol_factors.append("Price adjustment semantics unverified (short-window assessment only)")
+        if ohlcv_diag and (
+            ohlcv_diag.get("dropped_rows", 0) > 0
+            or ohlcv_diag.get("quarantined_bars", 0) > 0
+            or ohlcv_diag.get("discontinuity_count", 0) > 0
+        ):
+            vol_factors.append(
+                f"OHLCV anomalies/quarantine detected (dropped={ohlcv_diag.get('dropped_rows', 0)}, "
+                f"quarantined={ohlcv_diag.get('quarantined_bars', 0)}, "
+                f"discontinuities={ohlcv_diag.get('discontinuity_count', 0)})"
+            )
 
         return {
             "available": not all_unavail,
             "symbol": symbol.upper(),
             "ohlcv_adjustment_mode": prov_adj if (ohlcv is not None and not getattr(ohlcv, "empty", False)) else None,
+            "data_quality_diagnostics": ohlcv_diag,
             "information_cutoff": cutoff_utc.isoformat() if cutoff_utc is not None else None,
             "composite_score": round(composite, 1) if composite is not None else None,
             "composite_label": self._risk_label(composite) if composite is not None else "Insufficient data",

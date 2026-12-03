@@ -324,12 +324,14 @@ async def get_ohlcv(
     from app.data.market_data_provider import (
         AdjustmentMode,
         ensure_consistent_adjustment_mode,
+        summarize_ohlcv_diagnostics,
         sync_adjustment_mode_attr,
     )
 
     # Try cache first (stored as {"bars": [...], "_source": ..., "_adjustment_mode": ...})
     cached = await cache.get(cache_key)
     response_adj = expected_adj
+    diag_summary = None
     if cached and "bars" in cached and cached.get("_adjustment_mode") == expected_adj:
         cached.pop("_cache_hit", None)
         cached.pop("_cached_at", None)
@@ -337,6 +339,7 @@ async def get_ohlcv(
         bars = [_normalize_ohlcv_bar(b) for b in raw_bars if _normalize_ohlcv_bar(b)] if isinstance(raw_bars, list) else []
         source_name = cached.get("_source")
         response_adj = cached.get("_adjustment_mode") or AdjustmentMode.UNVERIFIED.value
+        diag_summary = summarize_ohlcv_diagnostics(cached.get("_diagnostics"))
         cache_hit = True
     else:
         # Fetch fresh from MarketDataProvider
@@ -346,6 +349,10 @@ async def get_ohlcv(
 
         df = result.data
         source_name = result.source
+        raw_diag = getattr(result, "diagnostics", None) or (
+            df.attrs.get("normalization_diagnostics") if isinstance(df, pd.DataFrame) else None
+        )
+        diag_summary = summarize_ohlcv_diagnostics(raw_diag)
         bars = []
         raw_result_adj = getattr(result, "adjustment_mode", None)
         if not isinstance(raw_result_adj, str):
@@ -381,10 +388,17 @@ async def get_ohlcv(
             adjustment_mode=actual_adj,
             provider=source_name or primary_provider,
         )
+        cache_payload: Dict[str, Any] = {
+            "bars": bars,
+            "_source": source_name,
+            "_adjustment_mode": actual_adj,
+        }
+        if diag_summary is not None:
+            cache_payload["_diagnostics"] = diag_summary
         # Cache as a dict wrapper so CacheManager can add metadata
         await cache.set(
             write_key,
-            {"bars": bars, "_source": source_name, "_adjustment_mode": actual_adj},
+            cache_payload,
             ttl=settings.redis_cache_ttl_indicators,
         )
 
@@ -404,6 +418,7 @@ async def get_ohlcv(
         timeframe=interval,
         adjustment_mode=response_adj,
         data=valid_bars,
+        diagnostics=diag_summary,
         freshness=_make_freshness(source=source_label, cache_hit=cache_hit, market_or_symbol=symbol),
     )
 

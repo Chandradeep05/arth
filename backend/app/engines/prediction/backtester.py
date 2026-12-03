@@ -126,6 +126,9 @@ class Backtester:
                         "symbol": symbol.upper(),
                         "error": True,
                         "message": f"Insufficient data: {len(X)} rows, need 100+",
+                        "adjustment_mode": X.attrs.get("adjustment_mode"),
+                        "information_cutoff": cutoff_utc.isoformat() if cutoff_utc is not None else None,
+                        "data_quality_diagnostics": X.attrs.get("normalization_diagnostics"),
                     }
 
                 # Expanding window with purge gap to prevent label leakage
@@ -212,6 +215,7 @@ class Backtester:
                     "predictions_evaluated": len(results),
                     "adjustment_mode": X.attrs.get("adjustment_mode"),
                     "information_cutoff": cutoff_utc.isoformat() if cutoff_utc is not None else None,
+                    "data_quality_diagnostics": X.attrs.get("normalization_diagnostics"),
                     "overall": {
                         "directional_accuracy_pct": round(float(overall_accuracy) * 100, 1),
                         "mean_absolute_error_pct": round(float(overall_mae), 2),

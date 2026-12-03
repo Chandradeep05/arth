@@ -319,6 +319,7 @@ class PredictionModel:
                         "fit_quality": "poor" if r2 < 0 else "moderate" if r2 < 0.1 else "good",
                         "adjustment_mode": hist_adj,
                         "information_cutoff": cutoff_utc.isoformat() if cutoff_utc is not None else None,
+                        "data_quality_diagnostics": X.attrs.get("normalization_diagnostics"),
                         "latest_close": latest_close,
                         "latest_close_timestamp": latest_close_ts,
                     },
