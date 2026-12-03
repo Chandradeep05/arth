@@ -217,6 +217,11 @@ COMMON_US_EQUITIES: Set[str] = {
     "TSLA", "UNH", "V", "WMT", "XOM",
 }
 
+# Major US ETFs
+COMMON_US_ETFS: Set[str] = {
+    "SPY", "QQQ", "DIA", "IWM", "VXX", "VOO", "IVV", "VTI",
+}
+
 # Crypto Assets
 CRYPTO_SYMBOLS: Set[str] = {
     "BTC-USD", "ETH-USD", "SOL-USD", "BTC", "ETH", "SOL",
@@ -413,23 +418,45 @@ def resolve_instrument(symbol: str) -> ResolvedInstrument:
             is_supported=True,
             is_index=False,
             is_ambiguous=False,
+            listing_status=ListingStatus.ACTIVE,
         )
 
-    # ── Valid General US Equity Ticker Pattern ──
-    # Single-token alphanumeric with dot/hyphen (e.g. BRK.B, BF.B)
-    import re
-    if re.match(r"^[A-Z]{1,5}(\.[A-Z]{1,2})?$", clean):
+    # ── Known US ETFs ──
+    if clean in COMMON_US_ETFS:
+        nasdaq_etfs = {"QQQ"}
+        ex = Exchange.NASDAQ if clean in nasdaq_etfs else Exchange.NYSE
         return ResolvedInstrument(
             canonical_symbol=clean,
             raw_symbol=symbol,
-            exchange=Exchange.NYSE,
+            exchange=ex,
             market=Market.US,
-            asset_class=AssetClass.EQUITY,
+            asset_class=AssetClass.ETF,
             currency="USD",
             currency_symbol="$",
             is_supported=True,
             is_index=False,
             is_ambiguous=False,
+            listing_status=ListingStatus.ACTIVE,
+        )
+
+    # ── Syntactically Valid but Unverified Ticker Pattern ──
+    # Single-token alphanumeric with dot/hyphen (e.g. BRK.B, BF.B)
+    # Distinct from verified instruments: exchange and support are UNKNOWN until verified.
+    import re
+    if re.match(r"^[A-Z]{1,5}(\.[A-Z]{1,2})?$", clean):
+        return ResolvedInstrument(
+            canonical_symbol=clean,
+            raw_symbol=symbol,
+            exchange=Exchange.UNKNOWN,
+            market=Market.UNKNOWN,
+            asset_class=AssetClass.EQUITY,
+            currency="USD",
+            currency_symbol="$",
+            is_supported=False,
+            is_index=False,
+            is_ambiguous=False,
+            listing_status=ListingStatus.UNKNOWN,
+            ambiguity_note=f"Unverified ticker symbol '{clean}'. Not found in verified instrument master.",
         )
 
     # ── Unsupported / Unknown Instrument ──
@@ -444,5 +471,6 @@ def resolve_instrument(symbol: str) -> ResolvedInstrument:
         is_supported=False,
         is_index=False,
         is_ambiguous=False,
+        listing_status=ListingStatus.UNKNOWN,
         ambiguity_note=f"Unknown or unsupported instrument identifier '{clean}'.",
     )
