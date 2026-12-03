@@ -54,6 +54,37 @@ class ResearchEngine:
             except Exception as e:
                 logger.warning("groq_client_init_failed", error=str(e))
 
+    @staticmethod
+    def _extract_indicators_with_metadata(history_result: Any) -> tuple[Any, Optional[str]]:
+        """Validate single-mode OHLCV adjustment provenance and compute technical indicators."""
+        if not history_result or not history_result.available or history_result.data is None:
+            return None, None
+        from app.data.market_data_provider import (
+            AdjustmentMode,
+            ensure_consistent_adjustment_mode,
+            sync_adjustment_mode_attr,
+        )
+
+        ohlcv_data = history_result.data
+        raw_adj = getattr(history_result, "adjustment_mode", None)
+        adj_mode: Optional[str] = raw_adj if isinstance(raw_adj, str) else None
+
+        if hasattr(ohlcv_data, "to_dict"):
+            ohlcv_data = sync_adjustment_mode_attr(ohlcv_data, adj_mode or AdjustmentMode.UNVERIFIED.value)
+            if not ohlcv_data.empty:
+                adj_mode = ensure_consistent_adjustment_mode([ohlcv_data], allow_unverified=True).value
+            else:
+                adj_mode = adj_mode or AdjustmentMode.UNVERIFIED.value
+            ohlcv_df = ohlcv_data.rename(columns=str.lower).reset_index()
+            bars = ohlcv_df.rename(columns={"datetime": "date"}).to_dict("records")
+        elif isinstance(ohlcv_data, dict):
+            bars = ohlcv_data.get("bars", ohlcv_data)
+        else:
+            bars = ohlcv_data
+
+        indicators = compute_indicators(bars) if (bars and isinstance(bars, list)) else None
+        return indicators, adj_mode
+
     async def generate_report(
         self,
         symbol: str,
@@ -79,22 +110,8 @@ class ResearchEngine:
         metrics = company_info.get("metrics", {})
 
         # Step 2: Compute technical indicators
-        indicators = None
         history_result = await self._data.get_history(symbol, period="3mo", interval="1d")
-        ohlcv_result = history_result.data if history_result.available else None
-        # get_ohlcv returns {"bars": [...], "_validation": {...}} or a plain list
-        if ohlcv_result is not None:
-            # history_result.data is a normalized DataFrame from MarketDataProvider
-            # compute_indicators expects a list of bar dicts, so convert if DataFrame
-            if hasattr(ohlcv_result, 'to_dict'):
-                ohlcv_df = ohlcv_result.rename(columns=str.lower).reset_index()
-                ohlcv = ohlcv_df.rename(columns={'datetime': 'date'}).to_dict('records')
-            elif isinstance(ohlcv_result, dict):
-                ohlcv = ohlcv_result.get("bars", ohlcv_result)
-            else:
-                ohlcv = ohlcv_result
-            if ohlcv and isinstance(ohlcv, list):
-                indicators = compute_indicators(ohlcv)
+        indicators, ohlcv_adj_mode = self._extract_indicators_with_metadata(history_result)
 
         # Step 3: Build prompt with real data
         if depth == "quick":
@@ -130,6 +147,7 @@ class ResearchEngine:
             "latency_ms": round(response.latency_ms, 2),
             "metrics": metrics,
             "indicators": indicators,
+            "ohlcv_adjustment_mode": ohlcv_adj_mode,
             "disclaimer": (
                 "⚠ This is AI-generated analysis for informational purposes only. "
                 "This is NOT financial advice. Always consult a qualified financial advisor."
@@ -174,19 +192,8 @@ class ResearchEngine:
         metrics = company_info.get("metrics", {})
 
         # Compute indicators
-        indicators = None
         history_result = await self._data.get_history(symbol, period="3mo", interval="1d")
-        ohlcv_result = history_result.data if history_result.available else None
-        if ohlcv_result is not None:
-            if hasattr(ohlcv_result, 'to_dict'):
-                ohlcv_df = ohlcv_result.rename(columns=str.lower).reset_index()
-                ohlcv = ohlcv_df.rename(columns={'datetime': 'date'}).to_dict('records')
-            elif isinstance(ohlcv_result, dict):
-                ohlcv = ohlcv_result.get("bars", ohlcv_result)
-            else:
-                ohlcv = ohlcv_result
-            if ohlcv and isinstance(ohlcv, list):
-                indicators = compute_indicators(ohlcv)
+        indicators, _ = self._extract_indicators_with_metadata(history_result)
 
         # Build prompt
         if depth == "quick":
@@ -249,19 +256,8 @@ class ResearchEngine:
         metrics = company_info.get("metrics", {})
 
         # Step 2: Compute indicators
-        indicators = None
         history_result = await self._data.get_history(symbol, period="3mo", interval="1d")
-        if history_result.available and history_result.data is not None:
-            ohlcv_data = history_result.data
-            if hasattr(ohlcv_data, 'to_dict'):
-                ohlcv_df = ohlcv_data.rename(columns=str.lower).reset_index()
-                bars = ohlcv_df.rename(columns={'datetime': 'date'}).to_dict('records')
-            elif isinstance(ohlcv_data, dict):
-                bars = ohlcv_data.get("bars", ohlcv_data)
-            else:
-                bars = ohlcv_data
-            if bars and isinstance(bars, list):
-                indicators = compute_indicators(bars)
+        indicators, ohlcv_adj_mode = self._extract_indicators_with_metadata(history_result)
 
         # Step 3: Retrieve RAG context
         rag_result = retriever.retrieve_context(
@@ -302,6 +298,7 @@ class ResearchEngine:
             "latency_ms": round(response.latency_ms, 2),
             "metrics": metrics,
             "indicators": indicators,
+            "ohlcv_adjustment_mode": ohlcv_adj_mode,
             "disclaimer": (
                 "⚠ This is AI-generated analysis for informational purposes only. "
                 "This is NOT financial advice. Always consult a qualified financial advisor."
@@ -346,19 +343,8 @@ class ResearchEngine:
 
         metrics = company_info.get("metrics", {})
 
-        indicators = None
         history_result = await self._data.get_history(symbol, period="3mo", interval="1d")
-        if history_result.available and history_result.data is not None:
-            ohlcv_data = history_result.data
-            if hasattr(ohlcv_data, 'to_dict'):
-                ohlcv_df = ohlcv_data.rename(columns=str.lower).reset_index()
-                bars = ohlcv_df.rename(columns={'datetime': 'date'}).to_dict('records')
-            elif isinstance(ohlcv_data, dict):
-                bars = ohlcv_data.get("bars", ohlcv_data)
-            else:
-                bars = ohlcv_data
-            if bars and isinstance(bars, list):
-                indicators = compute_indicators(bars)
+        indicators, _ = self._extract_indicators_with_metadata(history_result)
 
         # RAG context
         rag_result = retriever.retrieve_context(

@@ -321,14 +321,22 @@ async def get_ohlcv(
             "adj_close": None,
         }
 
-    # Try cache first (stored as {"bars": [...], "_source": ...})
+    from app.data.market_data_provider import (
+        AdjustmentMode,
+        ensure_consistent_adjustment_mode,
+        sync_adjustment_mode_attr,
+    )
+
+    # Try cache first (stored as {"bars": [...], "_source": ..., "_adjustment_mode": ...})
     cached = await cache.get(cache_key)
-    if cached and "bars" in cached:
+    response_adj = expected_adj
+    if cached and "bars" in cached and cached.get("_adjustment_mode") == expected_adj:
         cached.pop("_cache_hit", None)
         cached.pop("_cached_at", None)
         raw_bars = cached["bars"]
         bars = [_normalize_ohlcv_bar(b) for b in raw_bars if _normalize_ohlcv_bar(b)] if isinstance(raw_bars, list) else []
         source_name = cached.get("_source")
+        response_adj = cached.get("_adjustment_mode") or AdjustmentMode.UNVERIFIED.value
         cache_hit = True
     else:
         # Fetch fresh from MarketDataProvider
@@ -339,7 +347,14 @@ async def get_ohlcv(
         df = result.data
         source_name = result.source
         bars = []
+        raw_result_adj = getattr(result, "adjustment_mode", None)
+        if not isinstance(raw_result_adj, str):
+            raw_result_adj = None
+        actual_adj = raw_result_adj or AdjustmentMode.UNVERIFIED.value
         if isinstance(df, pd.DataFrame):
+            df = sync_adjustment_mode_attr(df, raw_result_adj or AdjustmentMode.UNVERIFIED.value)
+            if not df.empty:
+                actual_adj = ensure_consistent_adjustment_mode([df], allow_unverified=True).value
             for dt, row in df.iterrows():
                 dt_str = dt.isoformat() if hasattr(dt, "isoformat") else str(dt)
                 bar_dict = {
@@ -358,11 +373,7 @@ async def get_ohlcv(
         elif isinstance(df, list):
             bars = [_normalize_ohlcv_bar(b) for b in df if _normalize_ohlcv_bar(b)]
 
-        actual_adj = (
-            getattr(result, "adjustment_mode", None)
-            or (df.attrs.get("adjustment_mode") if hasattr(df, "attrs") and isinstance(df.attrs, dict) else None)
-            or expected_adj
-        )
+        response_adj = actual_adj
         write_key = cache.ohlcv_key(
             symbol,
             period,
@@ -391,6 +402,7 @@ async def get_ohlcv(
     return OHLCVResponse(
         symbol=symbol.upper(),
         timeframe=interval,
+        adjustment_mode=response_adj,
         data=valid_bars,
         freshness=_make_freshness(source=source_label, cache_hit=cache_hit, market_or_symbol=symbol),
     )
@@ -506,11 +518,21 @@ async def get_indicators(
 ):
     """Get computed technical indicators for a symbol."""
     from app.engines.market.indicators import compute_indicators
+    from app.data.market_data_provider import (
+        AdjustmentMode,
+        ensure_consistent_adjustment_mode,
+        sync_adjustment_mode_attr,
+    )
 
     cache = CacheManager(redis)
+    if hasattr(market_data, "get_history_cache_identity"):
+        primary_provider, expected_adj = market_data.get_history_cache_identity(symbol, "1d")
+    else:
+        primary_provider, expected_adj = None, AdjustmentMode.UNVERIFIED.value
+    ind_cache_key = cache.indicators_key(symbol, adjustment_mode=expected_adj, provider=primary_provider)
 
     # Try cache first or stampede-protected fetch
-    cached = await cache.get(cache.indicators_key(symbol))
+    cached = await cache.get(ind_cache_key)
     was_cached = cached is not None
     if not was_cached:
         async def _fetch_and_compute(sym: str = None, symbol: str = None) -> dict | None:
@@ -519,8 +541,15 @@ async def get_indicators(
             if not res or not res.available or res.data is None:
                 return None
             df = res.data
+            raw_res_adj = getattr(res, "adjustment_mode", None)
+            if not isinstance(raw_res_adj, str):
+                raw_res_adj = None
+            actual_adj = raw_res_adj or AdjustmentMode.UNVERIFIED.value
             bars = []
             if isinstance(df, pd.DataFrame):
+                df = sync_adjustment_mode_attr(df, raw_res_adj or AdjustmentMode.UNVERIFIED.value)
+                if not df.empty:
+                    actual_adj = ensure_consistent_adjustment_mode([df], allow_unverified=True).value
                 for _, row in df.iterrows():
                     bars.append({
                         "open": float(row["Open"]),
@@ -533,10 +562,18 @@ async def get_indicators(
                 bars = df["bars"]
             elif isinstance(df, list):
                 bars = df
-            return compute_indicators(bars)
+            computed = compute_indicators(bars)
+            if isinstance(computed, dict):
+                actual_src = res.source or primary_provider
+                computed["_source"] = actual_src
+                computed["_adjustment_mode"] = actual_adj
+                target_key = cache.indicators_key(s, adjustment_mode=actual_adj, provider=actual_src)
+                if target_key != ind_cache_key:
+                    computed["_cache_write_key"] = target_key
+            return computed
 
         indicators = await cache.get_or_fetch(
-            key=cache.indicators_key(symbol),
+            key=ind_cache_key,
             fetch_func=_fetch_and_compute,
             ttl=settings.redis_cache_ttl_indicators,
             sym=symbol,
@@ -552,8 +589,12 @@ async def get_indicators(
 
     indicators.pop("_cache_hit", None)
     indicators.pop("_cached_at", None)
+    indicators.pop("_cache_write_key", None)
+    ind_source = indicators.pop("_source", None)
+    ind_adj = indicators.pop("_adjustment_mode", None) or AdjustmentMode.UNVERIFIED.value
+    indicators.setdefault("adjustment_mode", ind_adj)
 
-    source_label = market_data.get_source_label(symbol)
+    source_label = market_data.get_source_label(symbol, ind_source)
 
     return {
         "success": True,

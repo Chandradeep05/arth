@@ -86,9 +86,34 @@ class PredictionModel:
                 import xgboost as xgb
                 from sklearn.metrics import r2_score, mean_absolute_error
 
+                from app.data.market_data_provider import (
+                    AdjustmentModeConflictError,
+                    ensure_consistent_adjustment_mode,
+                )
+
                 # Build features (2 years of daily data)
                 X, y = await self._feature_engineer.build_features(symbol, period="2y")
-                live_features = await self._feature_engineer.build_live_features(symbol)
+                hist_adj = X.attrs.get("adjustment_mode")
+                if hist_adj is not None:
+                    try:
+                        live_features = await self._feature_engineer.build_live_features(
+                            symbol,
+                            expected_adjustment_mode=hist_adj,
+                        )
+                    except TypeError:
+                        live_features = await self._feature_engineer.build_live_features(symbol)
+                else:
+                    live_features = await self._feature_engineer.build_live_features(symbol)
+
+                live_adj = getattr(self._feature_engineer, "_last_live_adjustment_mode", {}).get(sym)
+                if X.attrs.get("feature_version") is not None or hist_adj is not None or live_adj is not None:
+                    adj_frames: Dict[str, pd.DataFrame] = {"historical": X}
+                    if live_adj is not None:
+                        live_ref = pd.DataFrame({"_ref": [1.0]})
+                        live_ref.attrs["adjustment_mode"] = live_adj
+                        adj_frames["live"] = live_ref
+                    verified_adj = ensure_consistent_adjustment_mode(adj_frames, allow_unverified=False)
+                    hist_adj = verified_adj.value
 
                 expected_cols = list(self._feature_engineer.FEATURE_NAMES)
                 if X.attrs.get("feature_version") is not None:
@@ -231,6 +256,7 @@ class PredictionModel:
                         "r2_score": round(r2, 4),
                         "mae": round(mae, 6),
                         "fit_quality": "poor" if r2 < 0 else "moderate" if r2 < 0.1 else "good",
+                        "adjustment_mode": hist_adj,
                         "latest_close": latest_close,
                         "latest_close_timestamp": latest_close_ts,
                     },
@@ -248,14 +274,20 @@ class PredictionModel:
                 return result
 
         except Exception as e:
-            logger.error("prediction_failed", symbol=symbol, error=str(e))
+            from app.data.market_data_provider import AdjustmentModeConflictError
+            is_adj_conflict = isinstance(e, AdjustmentModeConflictError)
+            logger.error("prediction_failed", symbol=symbol, error=str(e), adjustment_conflict=is_adj_conflict)
             gc.collect()
-            return {
+            out: Dict[str, Any] = {
                 "symbol": symbol.upper(),
                 "error": True,
                 "message": f"Could not generate prediction: {str(e)}",
                 "generated_at": datetime.now(timezone.utc).isoformat(),
             }
+            if is_adj_conflict:
+                out["abstained"] = True
+                out["reason_code"] = "ADJUSTMENT_MODE_CONFLICT"
+            return out
 
     def _compute_shap(
         self, model, live_df: pd.DataFrame, feature_names: List[str]

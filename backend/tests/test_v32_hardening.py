@@ -192,7 +192,9 @@ async def test_live_fundamentals_are_nan():
             "Close": np.random.rand(120)*100,
             "Volume": np.random.rand(120)*1000
         }, index=dates)
+        df.attrs["adjustment_mode"] = "SPLIT_ADJUSTED"
         mock_hist.data = df
+        mock_hist.adjustment_mode = "SPLIT_ADJUSTED"
         mock_md.get_history = AsyncMock(return_value=mock_hist)
         
         features = await fe.build_live_features("AAPL")

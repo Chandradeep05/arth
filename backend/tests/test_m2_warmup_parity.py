@@ -128,6 +128,7 @@ async def test_prediction_model_abstains_on_schema_mismatch_or_insufficient_purg
     # Versioned feature frame schema mismatch against FEATURE_NAMES -> must abstain
     bad_X = pd.DataFrame({"wrong_col": np.ones(40)})
     bad_X.attrs["feature_version"] = ACTIVE_FEATURE_VERSION
+    bad_X.attrs["adjustment_mode"] = AdjustmentMode.SPLIT_ADJUSTED.value
     y = pd.Series(np.zeros(40))
     mock_xgb = MagicMock()
 
@@ -141,6 +142,7 @@ async def test_prediction_model_abstains_on_schema_mismatch_or_insufficient_purg
     # Too few samples remaining after 80/20 split + 5-bar purge (len=15 -> train_end=7 < 10)
     small_X = pd.DataFrame({c: np.ones(15) for c in FEATURE_NAMES})
     small_X.attrs["feature_version"] = ACTIVE_FEATURE_VERSION
+    small_X.attrs["adjustment_mode"] = AdjustmentMode.SPLIT_ADJUSTED.value
     small_y = pd.Series(np.zeros(15))
     live_valid = {c: (np.nan if c in {"pe_ratio", "pb_ratio", "market_cap_log"} else 1.0) for c in FEATURE_NAMES}
 

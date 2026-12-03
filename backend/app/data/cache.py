@@ -241,8 +241,12 @@ class CacheManager:
             try:
                 data = await fetch_func(*args, **kwargs)
                 if data is not None:
-                    await self.set(key, data, ttl)
-                    data["_cache_hit"] = False
+                    write_key = key
+                    if isinstance(data, dict) and data.get("_cache_write_key"):
+                        write_key = str(data.pop("_cache_write_key"))
+                    await self.set(write_key, data, ttl)
+                    if isinstance(data, dict):
+                        data["_cache_hit"] = False
                 return data
             except Exception as e:
                 logger.error("cache_fetch_failed", key=key, error=str(e))
@@ -281,8 +285,17 @@ class CacheManager:
         return base
 
     @staticmethod
-    def indicators_key(symbol: str) -> str:
-        return f"indicators:{symbol.upper()}"
+    def indicators_key(
+        symbol: str,
+        adjustment_mode: str | None = None,
+        provider: str | None = None,
+    ) -> str:
+        base = f"indicators:{symbol.upper()}"
+        if provider:
+            base = f"{base}:{provider.upper()}"
+        if adjustment_mode:
+            return f"{base}:{adjustment_mode.upper()}"
+        return base
 
     @staticmethod
     def company_key(symbol: str) -> str:

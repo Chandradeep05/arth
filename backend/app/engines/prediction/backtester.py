@@ -203,6 +203,7 @@ class Backtester:
                     "symbol": symbol.upper(),
                     "backtest_days": lookback_days,
                     "predictions_evaluated": len(results),
+                    "adjustment_mode": X.attrs.get("adjustment_mode"),
                     "overall": {
                         "directional_accuracy_pct": round(float(overall_accuracy) * 100, 1),
                         "mean_absolute_error_pct": round(float(overall_mae), 2),
@@ -226,19 +227,29 @@ class Backtester:
                 return result
 
         except Exception as e:
-            logger.error("backtest_failed", symbol=symbol, error=str(e))
-            return {
+            from app.data.market_data_provider import AdjustmentModeConflictError
+            is_adj_conflict = isinstance(e, AdjustmentModeConflictError)
+            logger.error("backtest_failed", symbol=symbol, error=str(e), adjustment_conflict=is_adj_conflict)
+            err_out: Dict[str, Any] = {
                 "symbol": symbol.upper(),
                 "error": True,
                 "message": f"Backtest failed: {str(e)}",
             }
+            if is_adj_conflict:
+                err_out["abstained"] = True
+                err_out["reason_code"] = "ADJUSTMENT_MODE_CONFLICT"
+            return err_out
 
     def get_cached_accuracy(self, symbol: str, lookback_days: int = 90) -> Optional[Dict[str, Any]]:
-        """Get last cached backtest result for a symbol."""
+        """Get last cached backtest result for a symbol (ignoring unverified/pre-remediation caches)."""
         filepath = _ACCURACY_DIR / f"{symbol.upper().replace('.', '_')}_{lookback_days}d_accuracy.json"
         if filepath.exists():
             try:
-                return json.loads(filepath.read_text())
+                payload = json.loads(filepath.read_text())
+                adj_mode = payload.get("adjustment_mode") if isinstance(payload, dict) else None
+                if adj_mode not in {"RAW_EXCHANGE", "SPLIT_ADJUSTED", "DIVIDEND_ADJUSTED", "DIVIDEND_SPLIT_ADJUSTED"}:
+                    return None
+                return payload
             except Exception:
                 return None
         return None

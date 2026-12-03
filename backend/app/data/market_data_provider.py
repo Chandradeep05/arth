@@ -33,6 +33,22 @@ class AdjustmentModeConflictError(ValueError):
     """Raised when OHLCV datasets have missing, unverified, or conflicting AdjustmentModes."""
 
 
+def sync_adjustment_mode_attr(
+    df: Any,
+    explicit_mode: Any = None,
+) -> Any:
+    """Propagate a valid explicit adjustment_mode (e.g. DataResult.adjustment_mode) onto df.attrs."""
+    if not isinstance(df, pd.DataFrame):
+        return df
+    attrs = dict(df.attrs) if isinstance(getattr(df, "attrs", None), dict) else {}
+    if not attrs.get("adjustment_mode") and isinstance(explicit_mode, (str, AdjustmentMode)):
+        val = explicit_mode.value if isinstance(explicit_mode, AdjustmentMode) else explicit_mode
+        if val in {m.value for m in AdjustmentMode}:
+            attrs["adjustment_mode"] = val
+            df.attrs = attrs
+    return df
+
+
 def ensure_consistent_adjustment_mode(
     datasets: Any,
     *,
@@ -766,6 +782,7 @@ class MarketDataProvider:
         period: str = '1y',
         interval: str = '1d',
         information_cutoff: Any = None,
+        require_verified_adjustment: bool = False,
     ) -> DataResult:
         symbol = self._normalize_symbol(symbol)
         from app.core.instrument_resolver import (
@@ -775,6 +792,7 @@ class MarketDataProvider:
         from app.core.pit import enforce_ohlcv_cutoff
 
         chain = self._get_chain(symbol, "history")
+        skipped_unverified = False
         for provider in chain:
             try:
                 if provider == "twelvedata":
@@ -788,6 +806,16 @@ class MarketDataProvider:
                     data = None
 
                 adj_mode = self.adjustment_mode_for_provider(provider, interval, data=data)
+                if require_verified_adjustment and adj_mode == AdjustmentMode.UNVERIFIED.value:
+                    skipped_unverified = True
+                    logger.warning(
+                        "history_provider_unverified_skipped",
+                        provider=provider,
+                        symbol=symbol,
+                        interval=interval,
+                        adjustment_mode=adj_mode,
+                    )
+                    continue
                 df, diag = normalize_ohlcv_with_diagnostics(data, source=provider, adjustment_mode=adj_mode)
                 if df is not None and not df.empty:
                     # Enforce point-in-time cutoff before downstream discontinuity/quarantine checks
@@ -837,6 +865,13 @@ class MarketDataProvider:
             except Exception as e:
                 logger.warning("history_provider_failed", provider=provider, symbol=symbol, error=str(e))
 
+        if skipped_unverified:
+            return DataResult(
+                None,
+                DataStatus.UNSUPPORTED_CAPABILITY,
+                chain[0] if chain else None,
+                "No history provider with verified adjustment semantics available",
+            )
         return DataResult(None, DataStatus.UNAVAILABLE_PROVIDER, chain[0] if chain else None, "No history available")
 
     async def get_ohlcv(
@@ -845,6 +880,7 @@ class MarketDataProvider:
         period: str = '1y',
         interval: str = '1d',
         information_cutoff: Any = None,
+        require_verified_adjustment: bool = False,
     ) -> DataResult:
         """Alias for get_history to match adapter interface conventions."""
         return await self.get_history(
@@ -852,6 +888,7 @@ class MarketDataProvider:
             period=period,
             interval=interval,
             information_cutoff=information_cutoff,
+            require_verified_adjustment=require_verified_adjustment,
         )
 
     async def get_company_info(self, symbol: str) -> DataResult:

@@ -235,11 +235,13 @@ async def test_feature_engineering_lookback_parity():
     df = pd.DataFrame(bars)
     dates = pd.date_range("2025-01-01", periods=260, freq="B")
     df.index = dates
+    df.attrs["adjustment_mode"] = "RAW_EXCHANGE"
 
     mock_result = DataResult(
         data=df,
         status=DataStatus.SUCCESS,
         source="test",
+        adjustment_mode="RAW_EXCHANGE",
     )
 
     fe = FeatureEngineer()

@@ -54,6 +54,7 @@ class ModelInfo(BaseModel):
     validation_samples: Optional[int] = None
     r2_score: float
     mae: Optional[float] = None
+    adjustment_mode: Optional[str] = None
 
 
 class ForecastResponse(BaseModel):
@@ -64,6 +65,8 @@ class ForecastResponse(BaseModel):
     model_info: Optional[ModelInfo] = None
     disclaimer: Optional[str] = None
     error: Optional[bool] = None
+    abstained: Optional[bool] = None
+    reason_code: Optional[str] = None
     message: Optional[str] = None
     generated_at: str
 
@@ -84,10 +87,13 @@ class AccuracyResponse(BaseModel):
     symbol: str
     backtest_days: Optional[int] = None
     predictions_evaluated: Optional[int] = None
+    adjustment_mode: Optional[str] = None
     overall: Optional[AccuracyOverall] = None
     by_confidence_band: Optional[Dict[str, AccuracyBand]] = None
     context: Optional[str] = None
     error: Optional[bool] = None
+    abstained: Optional[bool] = None
+    reason_code: Optional[str] = None
     message: Optional[str] = None
     generated_at: Optional[str] = None
 

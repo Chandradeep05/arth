@@ -45,6 +45,10 @@ def _safe(val, default=0.0) -> float:
 class FeatureEngineer:
     """Builds feature vectors from historical + fundamental data."""
 
+    def __init__(self) -> None:
+        self._last_build_adjustment_mode: Dict[str, str] = {}
+        self._last_live_adjustment_mode: Dict[str, str] = {}
+
     FEATURE_NAMES_V1 = [
         "return_1d", "return_5d", "return_20d",
         "volatility_20d", "gap",
@@ -122,18 +126,22 @@ class FeatureEngineer:
         """
         from app.core.instrument_resolver import segment_ohlcv_by_continuity
         from app.core.pit import enforce_ohlcv_cutoff
+        from app.data.market_data_provider import (
+            AdjustmentMode,
+            ensure_consistent_adjustment_mode,
+            sync_adjustment_mode_attr,
+        )
 
+        use_verified_flag = getattr(market_data, "_get_upstox", lambda: None)() is not None
+        hist_kwargs: Dict[str, Any] = {"period": period, "interval": "1d"}
         if information_cutoff is not None:
-            try:
-                history_result = await market_data.get_history(
-                    symbol,
-                    period=period,
-                    interval='1d',
-                    information_cutoff=information_cutoff,
-                )
-            except TypeError:
-                history_result = await market_data.get_history(symbol, period=period, interval='1d')
-        else:
+            hist_kwargs["information_cutoff"] = information_cutoff
+        if use_verified_flag:
+            hist_kwargs["require_verified_adjustment"] = True
+
+        try:
+            history_result = await market_data.get_history(symbol, **hist_kwargs)
+        except TypeError:
             history_result = await market_data.get_history(symbol, period=period, interval='1d')
 
         if not history_result.available:
@@ -149,6 +157,12 @@ class FeatureEngineer:
                 f"Insufficient data for {symbol}: need {self.MIN_WARMUP_BARS}+ daily bars "
                 f"for indicator warm-up (found {len(hist) if hist is not None else 0})"
             )
+
+        hist = sync_adjustment_mode_attr(hist, getattr(history_result, "adjustment_mode", None))
+        verified_adj = ensure_consistent_adjustment_mode(
+            {"historical": hist},
+            allow_unverified=False,
+        )
 
         # Compute rolling indicators and forward target per continuous segment so no
         # calculation bridges across corporate actions, quarantined gaps, or unverified breaks,
@@ -188,6 +202,8 @@ class FeatureEngineer:
         y = df_features["target_5d"].astype(float)
         X.attrs["feature_version"] = self.ACTIVE_FEATURE_VERSION
         X.attrs["min_warmup_bars"] = self.MIN_WARMUP_BARS
+        X.attrs["adjustment_mode"] = verified_adj.value
+        self._last_build_adjustment_mode[symbol.upper()] = verified_adj.value
 
         return X, y
 
@@ -195,6 +211,7 @@ class FeatureEngineer:
         self,
         symbol: str,
         information_cutoff: Any = None,
+        expected_adjustment_mode: Optional[str] = None,
     ) -> Dict[str, float]:
         """Build feature vector for the most recent trading day (for prediction).
 
@@ -203,23 +220,27 @@ class FeatureEngineer:
         - 1-year lookback (250+ bars) for train/serve indicator warm-up parity (M1.1)
         - Explicit abstention on missing/unwarmed technical indicators (M1.2)
         - Scale-invariant feature compatibility (M1.5)
+        - Verified comparable AdjustmentMode enforcement (rejects UNVERIFIED / mismatches)
         - Continuity segmentation so rolling windows never cross corporate actions
         """
         from app.core.instrument_resolver import segment_ohlcv_by_continuity
         from app.core.pit import enforce_ohlcv_cutoff
+        from app.data.market_data_provider import (
+            ensure_consistent_adjustment_mode,
+            sync_adjustment_mode_attr,
+        )
 
         # M1.1: 1y lookback (~252 trading days) ensures parity with training indicator convergence
+        use_verified_flag = getattr(market_data, "_get_upstox", lambda: None)() is not None
+        hist_kwargs: Dict[str, Any] = {"period": "1y", "interval": "1d"}
         if information_cutoff is not None:
-            try:
-                history_result = await market_data.get_history(
-                    symbol,
-                    period='1y',
-                    interval='1d',
-                    information_cutoff=information_cutoff,
-                )
-            except TypeError:
-                history_result = await market_data.get_history(symbol, period='1y', interval='1d')
-        else:
+            hist_kwargs["information_cutoff"] = information_cutoff
+        if use_verified_flag:
+            hist_kwargs["require_verified_adjustment"] = True
+
+        try:
+            history_result = await market_data.get_history(symbol, **hist_kwargs)
+        except TypeError:
             history_result = await market_data.get_history(symbol, period='1y', interval='1d')
 
         if not history_result.available:
@@ -243,6 +264,15 @@ class FeatureEngineer:
                 f"Insufficient recent data for {symbol}: need {self.MIN_WARMUP_BARS}+ daily bars "
                 f"for indicator warm-up (found {len(latest_seg)} continuous)"
             )
+
+        hist = sync_adjustment_mode_attr(hist, getattr(history_result, "adjustment_mode", None))
+        datasets_to_check: Dict[str, pd.DataFrame] = {"live": hist}
+        if expected_adjustment_mode is not None:
+            ref_df = pd.DataFrame({"_ref": [1.0]})
+            ref_df.attrs["adjustment_mode"] = expected_adjustment_mode
+            datasets_to_check["historical"] = ref_df
+        verified_adj = ensure_consistent_adjustment_mode(datasets_to_check, allow_unverified=False)
+        self._last_live_adjustment_mode[symbol.upper()] = verified_adj.value
 
         valid_close_bars = int(pd.to_numeric(latest_seg["Close"], errors="coerce").dropna().shape[0])
         if valid_close_bars < self.MIN_WARMUP_BARS:
@@ -290,13 +320,20 @@ class FeatureEngineer:
         self,
         symbol: str,
         information_cutoff: Any = None,
+        expected_adjustment_mode: Optional[str] = None,
     ) -> pd.DataFrame:
         """Return single-row DataFrame matching ``build_features()[0]`` schema, column order, and dtypes."""
-        features = await self.build_live_features(symbol, information_cutoff=information_cutoff)
+        features = await self.build_live_features(
+            symbol,
+            information_cutoff=information_cutoff,
+            expected_adjustment_mode=expected_adjustment_mode,
+        )
         cols = list(self.FEATURE_NAMES)
         frame = pd.DataFrame([{c: features[c] for c in cols}])[cols].astype(float)
         frame.attrs["feature_version"] = self.ACTIVE_FEATURE_VERSION
         frame.attrs["min_warmup_bars"] = self.MIN_WARMUP_BARS
+        if symbol.upper() in self._last_live_adjustment_mode:
+            frame.attrs["adjustment_mode"] = self._last_live_adjustment_mode[symbol.upper()]
         return frame
 
     # ── Technical indicator helpers ──

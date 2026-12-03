@@ -85,6 +85,7 @@ class OHLCVResponse(BaseModel):
     success: bool = True
     symbol: str
     timeframe: str = "1d"
+    adjustment_mode: Optional[str] = None
     data: List[OHLCVBar]
     freshness: FreshnessMetadata
     trace_id: str | None = None

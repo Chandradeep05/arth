@@ -112,15 +112,19 @@ class RiskEngine:
         )
 
         async def _fetch_ohlcv(symbol, period="3mo", interval="1d", **kw):
+            from app.data.market_data_provider import AdjustmentMode
             result = await self._data.get_history(symbol, period=period, interval=interval)
             if not result.available or result.data is None:
                 return None
             df = result.data
-            actual_adj = (
-                getattr(result, "adjustment_mode", None)
-                or (df.attrs.get("adjustment_mode") if isinstance(getattr(df, "attrs", None), dict) else None)
-                or expected_adj
-            )
+            raw_res_adj = getattr(result, "adjustment_mode", None)
+            if not isinstance(raw_res_adj, str):
+                raw_res_adj = None
+            raw_df_adj = df.attrs.get("adjustment_mode") if isinstance(getattr(df, "attrs", None), dict) else None
+            actual_adj = raw_res_adj or raw_df_adj or AdjustmentMode.UNVERIFIED.value
+            actual_src = getattr(result, "source", None)
+            if not isinstance(actual_src, str) or not actual_src:
+                actual_src = primary_provider or "unknown"
             # Serialize DataFrame to cache-safe canonical dict-of-records matching OHLCVBar
             if isinstance(df, pd.DataFrame) and not df.empty:
                 bars = []
@@ -133,11 +137,21 @@ class RiskEngine:
                         "close": float(row["Close"]),
                         "volume": int(row["Volume"]),
                     })
-                return {
+                payload: Dict[str, Any] = {
                     "bars": bars,
-                    "_source": result.source or primary_provider,
+                    "_source": actual_src,
                     "_adjustment_mode": actual_adj,
                 }
+                actual_key = cache.ohlcv_key(
+                    symbol,
+                    period,
+                    interval,
+                    adjustment_mode=actual_adj,
+                    provider=actual_src,
+                )
+                if actual_key != expected_ohlcv_key:
+                    payload["_cache_write_key"] = actual_key
+                return payload
             return None
 
         company = await cache.get_or_fetch(
@@ -155,40 +169,30 @@ class RiskEngine:
         )
 
         # Unwrap OHLCV from cache format → reconstruct DataFrame preserving provenance
+        from app.data.market_data_provider import (
+            AdjustmentMode,
+            ensure_consistent_adjustment_mode,
+            normalize_ohlcv,
+            sync_adjustment_mode_attr,
+        )
         ohlcv = None
+        prov_adj = AdjustmentMode.UNVERIFIED.value
         if isinstance(ohlcv_result, dict):
-            was_cache_hit = bool(ohlcv_result.pop("_cache_hit", False))
+            ohlcv_result.pop("_cache_hit", None)
             ohlcv_result.pop("_cached_at", None)
+            ohlcv_result.pop("_cache_write_key", None)
             cache_source_meta = ohlcv_result.pop("_cache_source", None)
             prov_source = ohlcv_result.pop("_source", None) or cache_source_meta or primary_provider or "cache"
-            prov_adj = ohlcv_result.pop("_adjustment_mode", None) or expected_adj
-            if not was_cache_hit and (
-                prov_source != primary_provider or prov_adj != expected_adj
-            ):
-                # Fallback provider differed from expected primary cache identity: segregate keys.
-                actual_ohlcv_key = cache.ohlcv_key(
-                    symbol,
-                    "3mo",
-                    "1d",
-                    adjustment_mode=prov_adj,
-                    provider=prov_source,
-                )
-                await cache.delete(expected_ohlcv_key)
-                await cache.set(
-                    actual_ohlcv_key,
-                    {
-                        "bars": ohlcv_result.get("bars"),
-                        "_source": prov_source,
-                        "_adjustment_mode": prov_adj,
-                    },
-                    ttl=300,
-                )
+            prov_adj = ohlcv_result.pop("_adjustment_mode", None) or AdjustmentMode.UNVERIFIED.value
             bars = ohlcv_result.get("bars")
             if bars and isinstance(bars, list):
-                from app.data.market_data_provider import normalize_ohlcv
                 ohlcv = normalize_ohlcv(bars, source=prov_source, adjustment_mode=prov_adj)
+                if ohlcv is not None and not ohlcv.empty:
+                    prov_adj = ensure_consistent_adjustment_mode([ohlcv], allow_unverified=True).value
         elif isinstance(ohlcv_result, pd.DataFrame):
-            ohlcv = ohlcv_result
+            ohlcv = sync_adjustment_mode_attr(ohlcv_result, AdjustmentMode.UNVERIFIED.value)
+            if not ohlcv.empty:
+                prov_adj = ensure_consistent_adjustment_mode([ohlcv], allow_unverified=True).value
 
         # Clean cache metadata from company
         if company:
@@ -250,9 +254,13 @@ class RiskEngine:
         available_count = sum(1 for d in dimensions if d.get("available", True))
         confidence = round(available_count / len(dimensions) * 100, 1) if dimensions else 0.0
 
+        if ohlcv is not None and prov_adj == "UNVERIFIED":
+            vol_factors.append("Price adjustment semantics unverified (short-window assessment only)")
+
         return {
             "available": not all_unavail,
             "symbol": symbol.upper(),
+            "ohlcv_adjustment_mode": prov_adj if (ohlcv is not None and not getattr(ohlcv, "empty", False)) else None,
             "composite_score": round(composite, 1) if composite is not None else None,
             "composite_label": self._risk_label(composite) if composite is not None else "Insufficient data",
             "dimensions": dimensions,
