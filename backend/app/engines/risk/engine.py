@@ -78,45 +78,80 @@ class RiskEngine:
     def __init__(self):
         self._data = market_data
 
-    async def compute_risk(self, symbol: str) -> Dict[str, Any]:
+    async def compute_risk(
+        self,
+        symbol: str,
+        information_cutoff: Any = None,
+    ) -> Dict[str, Any]:
         """Compute composite risk score for a symbol."""
+        from app.core.pit import (
+            enforce_fundamentals_cutoff,
+            enforce_ohlcv_cutoff,
+            parse_pit_timestamp,
+        )
         from app.data.cache import CacheManager
         from app.dependencies import get_redis
 
+        cutoff_utc = (
+            parse_pit_timestamp(information_cutoff, require_tz=True)
+            if information_cutoff is not None
+            else None
+        )
+
         dimensions = []
         factors_all: List[str] = []
-
-        # Route through cache to avoid redundant API calls.
-        # Without this, every risk request makes 2 fresh API calls
-        # (company_info + ohlcv) even though the same data was likely
-        # already fetched by the market page load.
-        redis = await get_redis()
-        cache = CacheManager(redis)
-
-        # Wrap MarketDataProvider calls for cache compatibility
-        # (cache expects raw data, not DataResult)
-        async def _fetch_company(symbol, **kw):
-            result = await self._data.get_company_info(symbol)
-            return result.data if result.available else None
 
         if hasattr(self._data, "get_history_cache_identity"):
             primary_provider, expected_adj = self._data.get_history_cache_identity(symbol, "1d")
         else:
             primary_provider, expected_adj = None, "UNVERIFIED"
-        expected_ohlcv_key = cache.ohlcv_key(
-            symbol,
-            "3mo",
-            "1d",
-            adjustment_mode=expected_adj,
-            provider=primary_provider,
-        )
+
+        cache = None
+        expected_ohlcv_key = None
+        if cutoff_utc is None:
+            # Route live un-cutoff calls through Redis cache to avoid redundant API calls.
+            redis = await get_redis()
+            cache = CacheManager(redis)
+            expected_ohlcv_key = cache.ohlcv_key(
+                symbol,
+                "3mo",
+                "1d",
+                adjustment_mode=expected_adj,
+                provider=primary_provider,
+            )
+
+        async def _fetch_company(symbol, **kw):
+            if cutoff_utc is not None:
+                try:
+                    result = await self._data.get_company_info(symbol, information_cutoff=cutoff_utc)
+                except TypeError:
+                    result = await self._data.get_company_info(symbol)
+                data = result.data if result.available else None
+                if not data:
+                    return None
+                filtered, _ = enforce_fundamentals_cutoff(data, cutoff_utc)
+                return filtered or None
+            result = await self._data.get_company_info(symbol)
+            return result.data if result.available else None
 
         async def _fetch_ohlcv(symbol, period="3mo", interval="1d", **kw):
             from app.data.market_data_provider import AdjustmentMode
-            result = await self._data.get_history(symbol, period=period, interval=interval)
+            if cutoff_utc is not None:
+                try:
+                    result = await self._data.get_history(
+                        symbol, period=period, interval=interval, information_cutoff=cutoff_utc
+                    )
+                except TypeError:
+                    result = await self._data.get_history(symbol, period=period, interval=interval)
+            else:
+                result = await self._data.get_history(symbol, period=period, interval=interval)
             if not result.available or result.data is None:
                 return None
             df = result.data
+            if cutoff_utc is not None and isinstance(df, pd.DataFrame) and not df.empty:
+                df = enforce_ohlcv_cutoff(df, symbol, cutoff_utc, interval=interval)
+                if df is None or df.empty:
+                    return None
             raw_res_adj = getattr(result, "adjustment_mode", None)
             if not isinstance(raw_res_adj, str):
                 raw_res_adj = None
@@ -142,31 +177,37 @@ class RiskEngine:
                     "_source": actual_src,
                     "_adjustment_mode": actual_adj,
                 }
-                actual_key = cache.ohlcv_key(
-                    symbol,
-                    period,
-                    interval,
-                    adjustment_mode=actual_adj,
-                    provider=actual_src,
-                )
-                if actual_key != expected_ohlcv_key:
-                    payload["_cache_write_key"] = actual_key
+                if expected_ohlcv_key is not None and cache is not None:
+                    actual_key = cache.ohlcv_key(
+                        symbol,
+                        period,
+                        interval,
+                        adjustment_mode=actual_adj,
+                        provider=actual_src,
+                    )
+                    if actual_key != expected_ohlcv_key:
+                        payload["_cache_write_key"] = actual_key
                 return payload
             return None
 
-        company = await cache.get_or_fetch(
-            key=cache.company_key(symbol),
-            fetch_func=_fetch_company,
-            ttl=3600,  # 1 hour — fundamentals don't change intraday
-            symbol=symbol,
-        )
+        if cache is not None and expected_ohlcv_key is not None:
+            company = await cache.get_or_fetch(
+                key=cache.company_key(symbol),
+                fetch_func=_fetch_company,
+                ttl=3600,  # 1 hour — fundamentals don't change intraday
+                symbol=symbol,
+            )
 
-        ohlcv_result = await cache.get_or_fetch(
-            key=expected_ohlcv_key,
-            fetch_func=_fetch_ohlcv,
-            ttl=300,  # 5 min — price data
-            symbol=symbol, period="3mo", interval="1d",
-        )
+            ohlcv_result = await cache.get_or_fetch(
+                key=expected_ohlcv_key,
+                fetch_func=_fetch_ohlcv,
+                ttl=300,  # 5 min — price data
+                symbol=symbol, period="3mo", interval="1d",
+            )
+        else:
+            # Never read from or write to live Redis caches under a historical PIT cutoff
+            company = await _fetch_company(symbol)
+            ohlcv_result = await _fetch_ohlcv(symbol, period="3mo", interval="1d")
 
         # Unwrap OHLCV from cache format → reconstruct DataFrame preserving provenance
         from app.data.market_data_provider import (
@@ -261,12 +302,13 @@ class RiskEngine:
             "available": not all_unavail,
             "symbol": symbol.upper(),
             "ohlcv_adjustment_mode": prov_adj if (ohlcv is not None and not getattr(ohlcv, "empty", False)) else None,
+            "information_cutoff": cutoff_utc.isoformat() if cutoff_utc is not None else None,
             "composite_score": round(composite, 1) if composite is not None else None,
             "composite_label": self._risk_label(composite) if composite is not None else "Insufficient data",
             "dimensions": dimensions,
             "sector": sector,
             "confidence": confidence,
-            "computed_at": datetime.now(timezone.utc).isoformat(),
+            "computed_at": (cutoff_utc or datetime.now(timezone.utc)).isoformat(),
             "disclaimer": (
                 "⚠ Risk scores are probabilistic assessments, not guarantees. "
                 "Past risk patterns may not predict future outcomes."

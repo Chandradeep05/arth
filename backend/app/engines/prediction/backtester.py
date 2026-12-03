@@ -74,11 +74,12 @@ class Backtester:
         from app.core.pit import parse_pit_timestamp
 
         sym = symbol.upper()
-        cutoff_tag = (
-            parse_pit_timestamp(information_cutoff, require_tz=True).isoformat()
+        cutoff_utc = (
+            parse_pit_timestamp(information_cutoff, require_tz=True)
             if information_cutoff is not None
-            else "live"
+            else None
         )
+        cutoff_tag = cutoff_utc.isoformat() if cutoff_utc is not None else "live"
         cache_key = f"{sym}_{lookback_days}_{cutoff_tag}"
         now = time.time()
 
@@ -105,13 +106,19 @@ class Backtester:
                 import xgboost as xgb
                 from sklearn.metrics import r2_score
 
-                try:
-                    X, y = await self._feature_engineer.build_features(
-                        symbol,
-                        period="2y",
-                        information_cutoff=information_cutoff,
-                    )
-                except TypeError:
+                if cutoff_utc is not None:
+                    from app.core.pit import PointInTimeError
+                    try:
+                        X, y = await self._feature_engineer.build_features(
+                            symbol,
+                            period="2y",
+                            information_cutoff=information_cutoff,
+                        )
+                    except TypeError as exc:
+                        raise PointInTimeError(
+                            f"FeatureEngineer.build_features does not enforce information_cutoff: {exc}"
+                        ) from exc
+                else:
                     X, y = await self._feature_engineer.build_features(symbol, period="2y")
 
                 if len(X) < 100:
@@ -204,6 +211,7 @@ class Backtester:
                     "backtest_days": lookback_days,
                     "predictions_evaluated": len(results),
                     "adjustment_mode": X.attrs.get("adjustment_mode"),
+                    "information_cutoff": cutoff_utc.isoformat() if cutoff_utc is not None else None,
                     "overall": {
                         "directional_accuracy_pct": round(float(overall_accuracy) * 100, 1),
                         "mean_absolute_error_pct": round(float(overall_mae), 2),
@@ -216,7 +224,7 @@ class Backtester:
                         f"In efficient markets, >55% is considered meaningful. "
                         f"This is NOT the probability of a profitable trade."
                     ),
-                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                    "generated_at": (cutoff_utc or datetime.now(timezone.utc)).isoformat(),
                 }
 
                 # Save to disk for historical tracking only on live un-cutoff runs
@@ -227,6 +235,9 @@ class Backtester:
                 return result
 
         except Exception as e:
+            from app.core.pit import PointInTimeError
+            if isinstance(e, PointInTimeError):
+                raise
             from app.data.market_data_provider import AdjustmentModeConflictError
             is_adj_conflict = isinstance(e, AdjustmentModeConflictError)
             logger.error("backtest_failed", symbol=symbol, error=str(e), adjustment_conflict=is_adj_conflict)

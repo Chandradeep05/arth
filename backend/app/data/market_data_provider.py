@@ -789,8 +789,13 @@ class MarketDataProvider:
             detect_unexplained_price_discontinuities,
             quarantine_corporate_action_bars,
         )
-        from app.core.pit import enforce_ohlcv_cutoff
+        from app.core.pit import PointInTimeError, enforce_ohlcv_cutoff, parse_pit_timestamp
 
+        cutoff_utc = (
+            parse_pit_timestamp(information_cutoff, require_tz=True)
+            if information_cutoff is not None
+            else None
+        )
         chain = self._get_chain(symbol, "history")
         skipped_unverified = False
         for provider in chain:
@@ -819,8 +824,8 @@ class MarketDataProvider:
                 df, diag = normalize_ohlcv_with_diagnostics(data, source=provider, adjustment_mode=adj_mode)
                 if df is not None and not df.empty:
                     # Enforce point-in-time cutoff before downstream discontinuity/quarantine checks
-                    if information_cutoff is not None:
-                        df = enforce_ohlcv_cutoff(df, symbol, information_cutoff, interval=interval)
+                    if cutoff_utc is not None:
+                        df = enforce_ohlcv_cutoff(df, symbol, cutoff_utc, interval=interval)
                         if df.empty:
                             continue
 
@@ -862,6 +867,8 @@ class MarketDataProvider:
                         adjustment_mode=adj_mode,
                         diagnostics=diag,
                     )
+            except PointInTimeError:
+                raise
             except Exception as e:
                 logger.warning("history_provider_failed", provider=provider, symbol=symbol, error=str(e))
 
@@ -891,7 +898,18 @@ class MarketDataProvider:
             require_verified_adjustment=require_verified_adjustment,
         )
 
-    async def get_company_info(self, symbol: str) -> DataResult:
+    async def get_company_info(
+        self,
+        symbol: str,
+        information_cutoff: Any = None,
+    ) -> DataResult:
+        from app.core.pit import enforce_fundamentals_cutoff, parse_pit_timestamp
+
+        cutoff_utc = (
+            parse_pit_timestamp(information_cutoff, require_tz=True)
+            if information_cutoff is not None
+            else None
+        )
         symbol = self._normalize_symbol(symbol)
         is_indian = symbol.endswith(('.NS', '.BO'))
         chain = self._get_chain(symbol, "company_info")
@@ -910,6 +928,19 @@ class MarketDataProvider:
                     data = None
 
                 if data:
+                    if cutoff_utc is not None:
+                        # Under PIT cutoff, never enrich with un-dated live NSE snapshots or live quotes.
+                        filtered_data, pit_diag = enforce_fundamentals_cutoff(data, cutoff_utc)
+                        if not filtered_data:
+                            return DataResult(
+                                None,
+                                DataStatus.EMPTY_DATA,
+                                provider,
+                                "Company info withheld under point-in-time cutoff",
+                                diagnostics=pit_diag,
+                            )
+                        return DataResult(filtered_data, DataStatus.SUCCESS, provider, diagnostics=pit_diag)
+
                     # Enrich Indian company info with market_cap from NSE if missing
                     if is_indian and (data.get("market_cap") is None or (data.get("metrics") or {}).get("market_cap") is None):
                         try:
@@ -958,8 +989,13 @@ class MarketDataProvider:
         symbol: str,
         information_cutoff: Any = None,
     ) -> DataResult:
-        from app.core.pit import enforce_fundamentals_cutoff
+        from app.core.pit import PointInTimeError, enforce_fundamentals_cutoff, parse_pit_timestamp
 
+        cutoff_utc = (
+            parse_pit_timestamp(information_cutoff, require_tz=True)
+            if information_cutoff is not None
+            else None
+        )
         symbol = self._normalize_symbol(symbol)
         chain = self._get_chain(symbol, "fundamentals")
         for provider in chain:
@@ -981,8 +1017,8 @@ class MarketDataProvider:
                     data = None
 
                 if data:
-                    if information_cutoff is not None:
-                        filtered_data, pit_diag = enforce_fundamentals_cutoff(data, information_cutoff)
+                    if cutoff_utc is not None:
+                        filtered_data, pit_diag = enforce_fundamentals_cutoff(data, cutoff_utc)
                         if not filtered_data:
                             return DataResult(
                                 None,
@@ -993,6 +1029,8 @@ class MarketDataProvider:
                             )
                         return DataResult(filtered_data, DataStatus.SUCCESS, provider, diagnostics=pit_diag)
                     return DataResult(data, DataStatus.SUCCESS, provider)
+            except PointInTimeError:
+                raise
             except Exception as e:
                 logger.warning("fundamentals_failed", provider=provider, symbol=symbol, error=str(e))
 
@@ -1004,8 +1042,13 @@ class MarketDataProvider:
         count: int = 15,
         information_cutoff: Any = None,
     ) -> DataResult:
-        from app.core.pit import enforce_news_cutoff
+        from app.core.pit import PointInTimeError, enforce_news_cutoff, parse_pit_timestamp
 
+        cutoff_utc = (
+            parse_pit_timestamp(information_cutoff, require_tz=True)
+            if information_cutoff is not None
+            else None
+        )
         symbol = self._normalize_symbol(symbol)
         chain = self._get_chain(symbol, "news")
         for provider in chain:
@@ -1019,10 +1062,12 @@ class MarketDataProvider:
                     articles = None
 
                 if articles:
-                    if information_cutoff is not None:
-                        kept, pit_stats = enforce_news_cutoff(articles, information_cutoff)
+                    if cutoff_utc is not None:
+                        kept, pit_stats = enforce_news_cutoff(articles, cutoff_utc)
                         return DataResult(kept, DataStatus.SUCCESS, provider, diagnostics=pit_stats)
                     return DataResult(articles, DataStatus.SUCCESS, provider)
+            except PointInTimeError:
+                raise
             except Exception as e:
                 logger.warning("news_provider_failed", provider=provider, symbol=symbol, error=str(e))
 

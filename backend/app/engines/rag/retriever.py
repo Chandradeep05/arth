@@ -32,35 +32,41 @@ class RAGRetriever:
         query: str,
         max_chunks: int = 8,
         max_chars: int = 6000,
+        information_cutoff: Any = None,
     ) -> Dict[str, Any]:
         """Retrieve relevant context for a research query.
 
-        Returns::
-
-            {
-                "context_text": str,      # text with [SOURCE N] markers
-                "sources": [              # ordered source list
-                    {"id": 1, "title": str, "source": str,
-                     "date": str, "type": str, "url": str},
-                    ...
-                ],
-                "chunks_retrieved": int,
-                "has_context": bool,
-            }
+        When ``information_cutoff`` is supplied, excludes any chunk without a
+        valid pre-cutoff availability/publication date so post-cutoff indexed
+        documents never leak into historical research prompts or citations.
         """
+        from app.core.pit import (
+            PointInTimeError,
+            parse_pit_availability_timestamp,
+            parse_pit_timestamp,
+        )
+
+        cutoff_utc = (
+            parse_pit_timestamp(information_cutoff, require_tz=True)
+            if information_cutoff is not None
+            else None
+        )
+
         if not self._vector_store.has_documents(symbol):
             return {
                 "context_text": "",
                 "sources": [],
                 "chunks_retrieved": 0,
                 "has_context": False,
+                "pit_filtered_count": 0,
             }
 
-        # Run semantic search
+        # Run semantic search (expand pool when PIT filtering so pre-cutoff docs aren't starved)
+        fetch_k = max(max_chunks * 4, 24) if cutoff_utc is not None else max_chunks
         results = self._vector_store.search(
             symbol=symbol,
             query=query,
-            n_results=max_chunks,
+            n_results=fetch_k,
         )
 
         if not results:
@@ -69,9 +75,35 @@ class RAGRetriever:
                 "sources": [],
                 "chunks_retrieved": 0,
                 "has_context": False,
+                "pit_filtered_count": 0,
             }
 
-        # De-duplicate by source title (keep highest relevance)
+        pit_filtered_count = 0
+        if cutoff_utc is not None:
+            eligible_results: List[Dict[str, Any]] = []
+            for r in results:
+                meta = r.get("metadata", {}) or {}
+                raw_ts = None
+                for key in ("available_at", "published_at", "filed_at", "as_of", "date"):
+                    val = meta.get(key)
+                    if val is not None and val != "" and str(val).strip().upper() != "N/A":
+                        raw_ts = val
+                        break
+                if raw_ts is None:
+                    pit_filtered_count += 1
+                    continue
+                try:
+                    avail_utc = parse_pit_availability_timestamp(raw_ts)
+                except (PointInTimeError, ValueError):
+                    pit_filtered_count += 1
+                    continue
+                if avail_utc > cutoff_utc:
+                    pit_filtered_count += 1
+                    continue
+                eligible_results.append(r)
+            results = eligible_results
+
+        # De-duplicate by source title (keep highest relevance), capped at max_chunks
         seen_titles: Dict[str, int] = {}
         unique_results: List[Dict[str, Any]] = []
         for r in results:
@@ -80,6 +112,17 @@ class RAGRetriever:
                 continue
             seen_titles[title] = len(unique_results)
             unique_results.append(r)
+            if len(unique_results) >= max_chunks:
+                break
+
+        if not unique_results:
+            return {
+                "context_text": "",
+                "sources": [],
+                "chunks_retrieved": 0,
+                "has_context": False,
+                "pit_filtered_count": pit_filtered_count,
+            }
 
         # Build formatted context with [SOURCE N] markers
         context_parts: List[str] = []
@@ -130,5 +173,6 @@ class RAGRetriever:
             "context_text": context_text,
             "sources": sources,
             "chunks_retrieved": len(sources),
-            "has_context": True,
+            "has_context": len(sources) > 0,
+            "pit_filtered_count": pit_filtered_count,
         }

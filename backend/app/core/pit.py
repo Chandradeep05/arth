@@ -14,6 +14,7 @@ are excluded when enforcing historical point-in-time cutoffs.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -50,6 +51,39 @@ _INTRADAY_DELTAS: Dict[str, timedelta] = {
 _IST = ZoneInfo("Asia/Kolkata")
 _ET = ZoneInfo("America/New_York")
 _EXCHANGE_CALENDAR = ExchangeCalendar()
+_COMPACT_8DIGIT_DATE_RE = re.compile(r"^\d{8}$")
+_PURE_NUMERIC_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
+_MIN_UNIX_EPOCH_SECONDS = 946684800.0  # 2000-01-01T00:00:00Z; prevents 8-digit YYYYMMDD integers masquerading as 1970 epochs
+
+
+_EPOCH_ZERO = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _fromtimestamp_utc_checked(ts_sec: float, raw_value: Any) -> datetime:
+    """Convert Unix seconds to UTC datetime, raising PointInTimeError on platform/range limits."""
+    try:
+        return datetime.fromtimestamp(ts_sec, tz=timezone.utc)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise PointInTimeError(f"Out-of-range numeric point-in-time timestamp: {raw_value!r}") from exc
+
+
+def parse_pit_availability_timestamp(raw_ts: Any) -> datetime:
+    """Normalize a filing/publication date or timestamp conservatively to UTC.
+
+    Both Python ``date`` and ISO ``YYYY-MM-DD`` strings map to 23:59:59+00:00
+    so date-only records never leak into earlier intraday cutoffs on that date.
+    """
+    if isinstance(raw_ts, date) and not isinstance(raw_ts, datetime):
+        return datetime(raw_ts.year, raw_ts.month, raw_ts.day, 23, 59, 59, tzinfo=timezone.utc)
+    if isinstance(raw_ts, str):
+        stripped = raw_ts.strip()
+        if len(stripped) == 10 and stripped.count("-") == 2:
+            try:
+                d = date.fromisoformat(stripped)
+                return datetime(d.year, d.month, d.day, 23, 59, 59, tzinfo=timezone.utc)
+            except ValueError as exc:
+                raise PointInTimeError(f"Invalid availability date: {raw_ts!r}") from exc
+    return parse_pit_timestamp(raw_ts, require_tz=True)
 
 
 class PointInTimeError(ValueError):
@@ -103,7 +137,11 @@ def parse_pit_timestamp(value: Any, *, require_tz: bool = False) -> datetime:
         if math.isnan(value) or math.isinf(value) or value <= 0:
             raise PointInTimeError(f"Invalid numeric point-in-time timestamp: {value!r}")
         ts_sec = float(value) / 1000.0 if abs(float(value)) > 1e11 else float(value)
-        return datetime.fromtimestamp(ts_sec, tz=timezone.utc)
+        if ts_sec < _MIN_UNIX_EPOCH_SECONDS:
+            raise PointInTimeError(
+                f"Numeric timestamp {value!r} resolves before 2000-01-01; pass ISO-8601 date or full Unix epoch."
+            )
+        return _fromtimestamp_utc_checked(ts_sec, value)
 
     if isinstance(value, date):
         if require_tz:
@@ -114,14 +152,24 @@ def parse_pit_timestamp(value: Any, *, require_tz: bool = False) -> datetime:
         raw = value.strip()
         if not raw:
             raise PointInTimeError("Empty timestamp string")
-        # Support pure numeric strings
-        try:
-            num = float(raw)
-            if not (math.isnan(num) or math.isinf(num)) and num > 0:
-                ts_sec = num / 1000.0 if abs(num) > 1e11 else num
-                return datetime.fromtimestamp(ts_sec, tz=timezone.utc)
-        except ValueError:
-            pass
+        if _COMPACT_8DIGIT_DATE_RE.match(raw):
+            raise PointInTimeError(
+                f"Ambiguous 8-digit numeric date string {value!r}; provide ISO-8601 date/datetime or full Unix epoch."
+            )
+        # Support genuine Unix epoch numeric strings (>= 2000-01-01 in seconds or ms)
+        if _PURE_NUMERIC_RE.match(raw):
+            try:
+                num = float(raw)
+            except ValueError as exc:
+                raise PointInTimeError(f"Invalid numeric timestamp: {value!r}") from exc
+            if math.isnan(num) or math.isinf(num) or num <= 0:
+                raise PointInTimeError(f"Invalid numeric point-in-time timestamp: {value!r}")
+            ts_sec = num / 1000.0 if abs(num) > 1e11 else num
+            if ts_sec < _MIN_UNIX_EPOCH_SECONDS:
+                raise PointInTimeError(
+                    f"Numeric string {value!r} resolves before 2000-01-01 ({ts_sec}s) and is likely an unformatted date, not a Unix epoch."
+                )
+            return _fromtimestamp_utc_checked(ts_sec, value)
 
         normalized = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
         try:
@@ -388,49 +436,40 @@ def enforce_fundamentals_cutoff(
     if isinstance(data.get("metrics"), dict):
         candidate_sources.append(data["metrics"])
 
-    raw_ts = None
-    ts_field = None
+    # Evaluate EVERY block (outer payload + nested metrics) so a newer/future nested
+    # timestamp never slips past an older outer snapshot timestamp.
+    found_timestamps: List[Tuple[datetime, str]] = []
     for src in candidate_sources:
-        for key in ("available_at", "filed_at", "published_at", "as_of", "market_cap_as_of", "period_end", "period"):
+        for key in ("available_at", "filed_at", "published_at", "as_of", "market_cap_as_of"):
             val = src.get(key)
             if val is not None and val != "":
-                raw_ts = val
-                ts_field = key
-                break
-        if raw_ts is not None:
-            break
+                try:
+                    ts = parse_pit_availability_timestamp(val)
+                except (PointInTimeError, ValueError):
+                    return {}, {
+                        "pit_enforced": True,
+                        "excluded_invalid_pit_timestamp": True,
+                        "source_field": key,
+                        "pit_cutoff": cutoff_utc.isoformat(),
+                    }
+                if ts > cutoff_utc:
+                    return {}, {
+                        "pit_enforced": True,
+                        "excluded_future_fundamentals": True,
+                        "available_at": ts.isoformat(),
+                        "source_field": key,
+                        "pit_cutoff": cutoff_utc.isoformat(),
+                    }
+                found_timestamps.append((ts, key))
 
-    if raw_ts is None:
+    if not found_timestamps:
         return {}, {
             "pit_enforced": True,
             "excluded_missing_pit_timestamp": True,
             "pit_cutoff": cutoff_utc.isoformat(),
         }
 
-    try:
-        # Date-only fiscal/filing dates (e.g. "2025-03-31") are treated conservatively as end of that UTC day
-        # unless timezone-aware, so a report dated 2025-03-31 does not leak into 2025-03-31 morning.
-        if isinstance(raw_ts, str) and len(raw_ts.strip()) == 10 and raw_ts.count("-") == 2:
-            d = date.fromisoformat(raw_ts.strip())
-            avail_utc = datetime(d.year, d.month, d.day, 23, 59, 59, tzinfo=timezone.utc)
-        else:
-            avail_utc = parse_pit_timestamp(raw_ts, require_tz=False)
-    except (PointInTimeError, ValueError):
-        return {}, {
-            "pit_enforced": True,
-            "excluded_invalid_pit_timestamp": True,
-            "pit_cutoff": cutoff_utc.isoformat(),
-        }
-
-    if avail_utc > cutoff_utc:
-        return {}, {
-            "pit_enforced": True,
-            "excluded_future_fundamentals": True,
-            "available_at": avail_utc.isoformat(),
-            "source_field": ts_field,
-            "pit_cutoff": cutoff_utc.isoformat(),
-        }
-
+    avail_utc, ts_field = max(found_timestamps, key=lambda pair: pair[0])
     return data, {
         "pit_enforced": True,
         "available_at": avail_utc.isoformat(),

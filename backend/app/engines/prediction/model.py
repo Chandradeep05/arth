@@ -59,18 +59,33 @@ class PredictionModel:
         self._feature_engineer = FeatureEngineer()
         self._forecast_cache: Dict[str, tuple[Dict[str, Any], float]] = {}
 
-    async def forecast(self, symbol: str) -> Dict[str, Any]:
+    async def forecast(
+        self,
+        symbol: str,
+        information_cutoff: Any = None,
+    ) -> Dict[str, Any]:
         """Generate 5-day forecast with SHAP explanations.
 
         Returns cached forecast if available within 10 minutes.
         Uses per-symbol concurrency lock to prevent duplicate XGBoost training.
+        When ``information_cutoff`` is supplied, isolates cache, enforces strict
+        point-in-time boundaries on feature generation, and sources the latest
+        close strictly from cutoff-filtered history rather than live quotes.
         """
+        from app.core.pit import PointInTimeError, parse_pit_timestamp
+
         sym = symbol.upper()
+        cutoff_utc = (
+            parse_pit_timestamp(information_cutoff, require_tz=True)
+            if information_cutoff is not None
+            else None
+        )
+        cache_key = f"{sym}::pit::{cutoff_utc.isoformat()}" if cutoff_utc is not None else sym
         now = time.time()
 
         # Fast-path cache check
-        if sym in self._forecast_cache:
-            data, exp = self._forecast_cache[sym]
+        if cache_key in self._forecast_cache:
+            data, exp = self._forecast_cache[cache_key]
             if now < exp:
                 return dict(data)
 
@@ -78,8 +93,8 @@ class PredictionModel:
             lock = await _get_symbol_lock(sym)
             async with lock:
                 now = time.time()
-                if sym in self._forecast_cache:
-                    data, exp = self._forecast_cache[sym]
+                if cache_key in self._forecast_cache:
+                    data, exp = self._forecast_cache[cache_key]
                     if now < exp:
                         return dict(data)
 
@@ -92,9 +107,44 @@ class PredictionModel:
                 )
 
                 # Build features (2 years of daily data)
-                X, y = await self._feature_engineer.build_features(symbol, period="2y")
+                if cutoff_utc is not None:
+                    try:
+                        X, y = await self._feature_engineer.build_features(
+                            symbol,
+                            period="2y",
+                            information_cutoff=cutoff_utc,
+                        )
+                    except TypeError as exc:
+                        raise PointInTimeError(
+                            f"FeatureEngineer.build_features does not enforce information_cutoff: {exc}"
+                        ) from exc
+                else:
+                    X, y = await self._feature_engineer.build_features(symbol, period="2y")
+
                 hist_adj = X.attrs.get("adjustment_mode")
-                if hist_adj is not None:
+                if cutoff_utc is not None:
+                    live_kwargs: Dict[str, Any] = {"information_cutoff": cutoff_utc}
+                    if hist_adj is not None:
+                        live_kwargs["expected_adjustment_mode"] = hist_adj
+                    try:
+                        live_features = await self._feature_engineer.build_live_features(
+                            symbol, **live_kwargs
+                        )
+                    except TypeError as exc:
+                        if "expected_adjustment_mode" in live_kwargs:
+                            try:
+                                live_features = await self._feature_engineer.build_live_features(
+                                    symbol, information_cutoff=cutoff_utc
+                                )
+                            except TypeError as inner_exc:
+                                raise PointInTimeError(
+                                    f"FeatureEngineer.build_live_features does not enforce information_cutoff: {inner_exc}"
+                                ) from inner_exc
+                        else:
+                            raise PointInTimeError(
+                                f"FeatureEngineer.build_live_features does not enforce information_cutoff: {exc}"
+                            ) from exc
+                elif hist_adj is not None:
                     try:
                         live_features = await self._feature_engineer.build_live_features(
                             symbol,
@@ -228,16 +278,27 @@ class PredictionModel:
                 del model, X_train, X_val, y_train, y_val
                 gc.collect()
 
-                # Fetch latest close price using market_data
-                from app.data.market_data_provider import market_data
-                quote_result = await market_data.get_quote(symbol)
-                if quote_result.available and quote_result.data:
-                    latest_close = quote_result.data.get("price")
-                    latest_close_ts = datetime.now(timezone.utc).isoformat()
+                # Fetch latest close strictly from cutoff-compliant history under PIT cutoff;
+                # only query live quotes on un-cutoff live forecasts.
+                if cutoff_utc is not None:
+                    live_meta = getattr(self._feature_engineer, "_last_live_bar_meta", {}).get(sym)
+                    if live_meta:
+                        latest_close = live_meta.get("close")
+                        latest_close_ts = live_meta.get("timestamp")
+                    else:
+                        latest_close = None
+                        latest_close_ts = cutoff_utc.isoformat()
                 else:
-                    latest_close = None
-                    latest_close_ts = None
+                    from app.data.market_data_provider import market_data
+                    quote_result = await market_data.get_quote(symbol)
+                    if quote_result.available and quote_result.data:
+                        latest_close = quote_result.data.get("price")
+                        latest_close_ts = datetime.now(timezone.utc).isoformat()
+                    else:
+                        latest_close = None
+                        latest_close_ts = None
 
+                generated_at_iso = (cutoff_utc or datetime.now(timezone.utc)).isoformat()
                 result = {
                     "symbol": symbol.upper(),
                     "prediction": {
@@ -257,6 +318,7 @@ class PredictionModel:
                         "mae": round(mae, 6),
                         "fit_quality": "poor" if r2 < 0 else "moderate" if r2 < 0.1 else "good",
                         "adjustment_mode": hist_adj,
+                        "information_cutoff": cutoff_utc.isoformat() if cutoff_utc is not None else None,
                         "latest_close": latest_close,
                         "latest_close_timestamp": latest_close_ts,
                     },
@@ -267,12 +329,14 @@ class PredictionModel:
                         "solely on model outputs. Past performance does not predict "
                         "future results."
                     ),
-                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                    "generated_at": generated_at_iso,
                 }
 
-                self._forecast_cache[sym] = (result, time.time() + 600)  # 10 min TTL from completion
+                self._forecast_cache[cache_key] = (result, time.time() + 600)  # 10 min TTL from completion
                 return result
 
+        except PointInTimeError:
+            raise
         except Exception as e:
             from app.data.market_data_provider import AdjustmentModeConflictError
             is_adj_conflict = isinstance(e, AdjustmentModeConflictError)
@@ -282,8 +346,10 @@ class PredictionModel:
                 "symbol": symbol.upper(),
                 "error": True,
                 "message": f"Could not generate prediction: {str(e)}",
-                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "generated_at": (cutoff_utc or datetime.now(timezone.utc)).isoformat(),
             }
+            if cutoff_utc is not None:
+                out["information_cutoff"] = cutoff_utc.isoformat()
             if is_adj_conflict:
                 out["abstained"] = True
                 out["reason_code"] = "ADJUSTMENT_MODE_CONFLICT"

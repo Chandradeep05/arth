@@ -48,6 +48,7 @@ class FeatureEngineer:
     def __init__(self) -> None:
         self._last_build_adjustment_mode: Dict[str, str] = {}
         self._last_live_adjustment_mode: Dict[str, str] = {}
+        self._last_live_bar_meta: Dict[str, Dict[str, Any]] = {}
 
     FEATURE_NAMES_V1 = [
         "return_1d", "return_5d", "return_20d",
@@ -142,7 +143,14 @@ class FeatureEngineer:
         try:
             history_result = await market_data.get_history(symbol, **hist_kwargs)
         except TypeError:
-            history_result = await market_data.get_history(symbol, period=period, interval='1d')
+            if "require_verified_adjustment" in hist_kwargs:
+                fallback_kwargs = {k: v for k, v in hist_kwargs.items() if k != "require_verified_adjustment"}
+                try:
+                    history_result = await market_data.get_history(symbol, **fallback_kwargs)
+                except TypeError:
+                    history_result = await market_data.get_history(symbol, period=period, interval='1d')
+            else:
+                history_result = await market_data.get_history(symbol, period=period, interval='1d')
 
         if not history_result.available:
             reason = history_result.reason or 'Data unavailable'
@@ -241,7 +249,14 @@ class FeatureEngineer:
         try:
             history_result = await market_data.get_history(symbol, **hist_kwargs)
         except TypeError:
-            history_result = await market_data.get_history(symbol, period='1y', interval='1d')
+            if "require_verified_adjustment" in hist_kwargs:
+                fallback_kwargs = {k: v for k, v in hist_kwargs.items() if k != "require_verified_adjustment"}
+                try:
+                    history_result = await market_data.get_history(symbol, **fallback_kwargs)
+                except TypeError:
+                    history_result = await market_data.get_history(symbol, period='1y', interval='1d')
+            else:
+                history_result = await market_data.get_history(symbol, period='1y', interval='1d')
 
         if not history_result.available:
             reason = history_result.reason or 'Data unavailable'
@@ -313,6 +328,12 @@ class FeatureEngineer:
         # Also store normalized MACD feature for V2 consumers
         macd_norm = last.get("macd_signal_norm", np.nan)
         features["macd_signal_norm"] = float(macd_norm) if macd_norm is not None else np.nan
+
+        last_idx = latest_seg.index[-1]
+        self._last_live_bar_meta[symbol.upper()] = {
+            "close": float(latest_seg["Close"].iloc[-1]),
+            "timestamp": last_idx.isoformat() if hasattr(last_idx, "isoformat") else str(last_idx),
+        }
 
         return features
 

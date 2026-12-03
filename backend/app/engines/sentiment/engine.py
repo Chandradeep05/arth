@@ -89,26 +89,38 @@ class SentimentEngine:
         is supplied, enforces strict point-in-time news filtering and evaluates
         time decay relative to the cutoff timestamp rather than wall-clock time.
         """
-        from app.core.pit import enforce_news_cutoff, parse_pit_timestamp
+        from app.core.pit import PointInTimeError, enforce_fundamentals_cutoff, enforce_news_cutoff, parse_pit_timestamp
         from app.data.cache import CacheManager
         from app.dependencies import get_redis
 
         cutoff_utc = parse_pit_timestamp(information_cutoff, require_tz=True) if information_cutoff is not None else None
         ref_ts = cutoff_utc.timestamp() if cutoff_utc is not None else time.time()
 
-        redis = await get_redis()
-        cache = CacheManager(redis)
-
         async def _fetch_company(symbol):
+            if cutoff_utc is not None:
+                try:
+                    result = await self._data.get_company_info(symbol, information_cutoff=cutoff_utc)
+                except TypeError:
+                    result = await self._data.get_company_info(symbol)
+                data = result.data if result.available else None
+                if not data:
+                    return None
+                filtered, _ = enforce_fundamentals_cutoff(data, cutoff_utc)
+                return filtered or None
             result = await self._data.get_company_info(symbol)
             return result.data if result.available else None
 
-        company = await cache.get_or_fetch(
-            key=cache.company_key(symbol),
-            fetch_func=_fetch_company,
-            ttl=3600,
-            symbol=symbol,
-        )
+        if cutoff_utc is None:
+            redis = await get_redis()
+            cache = CacheManager(redis)
+            company = await cache.get_or_fetch(
+                key=cache.company_key(symbol),
+                fetch_func=_fetch_company,
+                ttl=3600,
+                symbol=symbol,
+            )
+        else:
+            company = await _fetch_company(symbol)
         if company:
             company.pop("_cache_hit", None)
             company.pop("_cached_at", None)
@@ -132,6 +144,13 @@ class SentimentEngine:
             publisher = item.get("publisher", "Unknown")
             link = item.get("link", "")
             pub_time = item.get("providerPublishTime", 0)
+            if not pub_time:
+                raw_pub = item.get("available_at") or item.get("published_at")
+                if raw_pub is not None:
+                    try:
+                        pub_time = parse_pit_timestamp(raw_pub, require_tz=False).timestamp()
+                    except PointInTimeError:
+                        pub_time = 0
 
             # Classify with keywords
             score = self._keyword_score(title.lower())

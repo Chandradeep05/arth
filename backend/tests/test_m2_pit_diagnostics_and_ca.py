@@ -199,6 +199,339 @@ async def test_backtester_propagates_information_cutoff_without_disk_pollution()
     mock_save.assert_not_called()
 
 
+def test_pit_rejects_compact_dates_and_normalizes_unix_and_date_consistency():
+    from datetime import date
+
+    for bad_compact in ("20260115", 20260115, "19991231", "0"):
+        with pytest.raises(PointInTimeError):
+            parse_pit_timestamp(bad_compact, require_tz=True)
+
+    sec_dt = parse_pit_timestamp(1736899200, require_tz=True)
+    ms_dt = parse_pit_timestamp(1736899200000, require_tz=True)
+    assert sec_dt == datetime(2025, 1, 15, 0, 0, tzinfo=timezone.utc)
+    assert ms_dt == sec_dt
+
+    # Fiscal period / period_end must never act as public availability date (prevents filing-lag look-ahead)
+    cutoff_midday = datetime(2025, 6, 15, 12, 0, tzinfo=timezone.utc)
+    period_only, diag_period = enforce_fundamentals_cutoff(
+        {"pe_ratio": 22.0, "period": "2025-03-31", "period_end": "2025-03-31"},
+        cutoff_midday,
+    )
+    assert period_only == {}
+    assert diag_period["excluded_missing_pit_timestamp"] is True
+
+    # Python date and ISO date strings must both normalize conservatively to 23:59:59 UTC
+    iso_res, iso_diag = enforce_fundamentals_cutoff({"pe_ratio": 22.0, "filed_at": "2025-06-15"}, cutoff_midday)
+    date_res, date_diag = enforce_fundamentals_cutoff({"pe_ratio": 22.0, "filed_at": date(2025, 6, 15)}, cutoff_midday)
+    assert iso_res == {} and date_res == {}
+    assert iso_diag["available_at"] == "2025-06-15T23:59:59+00:00"
+    assert date_diag["available_at"] == "2025-06-15T23:59:59+00:00"
+
+    cutoff_eod = datetime(2025, 6, 15, 23, 59, 59, tzinfo=timezone.utc)
+    iso_ok, _ = enforce_fundamentals_cutoff({"pe_ratio": 22.0, "filed_at": "2025-06-15"}, cutoff_eod)
+    date_ok, _ = enforce_fundamentals_cutoff({"pe_ratio": 22.0, "filed_at": date(2025, 6, 15)}, cutoff_eod)
+    assert iso_ok["pe_ratio"] == 22.0
+    assert date_ok["pe_ratio"] == 22.0
+
+    # Naive timestamp strings in filed_at rejected
+    naive_res, naive_diag = enforce_fundamentals_cutoff(
+        {"pe_ratio": 22.0, "filed_at": "2025-06-15T10:00:00"},
+        cutoff_midday,
+    )
+    assert naive_res == {}
+    assert naive_diag["excluded_invalid_pit_timestamp"] is True
+
+
+@pytest.mark.asyncio
+async def test_market_data_get_company_info_pit_gating():
+    cutoff = datetime(2025, 6, 15, 12, 0, tzinfo=timezone.utc)
+    mdp = MarketDataProvider()
+    mdp._finnhub = MagicMock()
+    mdp._nse = MagicMock()
+    mdp._nse.get_company_info = AsyncMock(return_value={"market_cap": 999999999})
+    mdp.get_quote = AsyncMock(side_effect=AssertionError("Live quote must not be called under PIT cutoff"))
+
+    with patch.object(mdp, "_get_chain", return_value=["finnhub"]):
+        # Unversioned live payload withheld under cutoff without touching NSE live enrichment
+        mdp._finnhub.get_company_info = AsyncMock(return_value={"name": "TCS", "metrics": {"pe_ratio": 28.0}})
+        res_unversioned = await mdp.get_company_info("TCS.NS", information_cutoff=cutoff)
+        assert res_unversioned.status == DataStatus.EMPTY_DATA
+        assert res_unversioned.data is None
+        mdp._nse.get_company_info.assert_not_awaited()
+
+        # Future filed payload withheld
+        mdp._finnhub.get_company_info = AsyncMock(
+            return_value={"name": "TCS", "filed_at": "2025-06-20T00:00:00Z", "metrics": {"pe_ratio": 99.0}}
+        )
+        res_future = await mdp.get_company_info("TCS.NS", information_cutoff=cutoff)
+        assert res_future.status == DataStatus.EMPTY_DATA
+
+        # Past filed payload allowed cleanly without calling live get_quote
+        mdp._finnhub.get_company_info = AsyncMock(
+            return_value={"name": "TCS", "filed_at": "2025-06-10T00:00:00Z", "metrics": {"pe_ratio": 25.0}}
+        )
+        res_valid = await mdp.get_company_info("TCS.NS", information_cutoff=cutoff)
+        assert res_valid.available is True
+        assert res_valid.data["metrics"]["pe_ratio"] == 25.0
+
+
+@pytest.mark.asyncio
+async def test_risk_engine_pit_cutoff_excludes_future_bars_and_unversioned_fundamentals():
+    from app.engines.risk.engine import RiskEngine
+
+    cutoff = datetime(2025, 4, 15, 22, 0, tzinfo=timezone.utc)
+    df_full = _make_clean_df("2025-01-01", 100, base_price=100.0)
+    # Poison post-cutoff close prices dramatically; volatility would spike if leaked
+    df_full.loc[df_full.index > pd.Timestamp("2025-04-15", tz="UTC"), "Close"] = 5000.0
+    df_full.attrs["adjustment_mode"] = AdjustmentMode.SPLIT_ADJUSTED.value
+
+    mock_data = MagicMock()
+    mock_data.get_history_cache_identity = MagicMock(return_value=("twelvedata", "SPLIT_ADJUSTED"))
+    mock_data.get_company_info = AsyncMock(
+        return_value=DataResult(
+            {"name": "AAPL", "filed_at": "2025-06-01T00:00:00Z", "metrics": {"debt_to_equity": 10.0, "pe_ratio": -5.0}},
+            DataStatus.SUCCESS,
+            "finnhub",
+        )
+    )
+    mock_data.get_history = AsyncMock(
+        return_value=DataResult(df_full, DataStatus.SUCCESS, "twelvedata", adjustment_mode="SPLIT_ADJUSTED")
+    )
+
+    engine = RiskEngine()
+    engine._data = mock_data
+
+    with patch("app.dependencies.get_redis", AsyncMock(side_effect=AssertionError("Must not read live Redis cache under PIT"))):
+        risk_out = await engine.compute_risk("AAPL", information_cutoff=cutoff)
+
+    assert risk_out["information_cutoff"] == cutoff.isoformat()
+    assert risk_out["computed_at"] == cutoff.isoformat()
+    vol_dim = next(d for d in risk_out["dimensions"] if d["dimension"] == "volatility")
+    fin_dim = next(d for d in risk_out["dimensions"] if d["dimension"] == "financial_health")
+    # Post-cutoff 5000.0 price spike excluded -> volatility remains low
+    assert vol_dim["available"] is True
+    assert vol_dim["score"] < 40.0
+    # Future fundamentals withheld -> financial health unavailable with honest factor
+    assert fin_dim["available"] is False
+    assert fin_dim["factors"] == ["Limited fundamental data available"]
+
+
+@pytest.mark.asyncio
+async def test_prediction_model_and_backtester_fail_closed_and_isolate_pit():
+    from app.engines.prediction.model import PredictionModel
+
+    cutoff1 = datetime(2025, 6, 15, 22, 0, tzinfo=timezone.utc)
+    cutoff2 = datetime(2025, 7, 15, 22, 0, tzinfo=timezone.utc)
+    df_full = _make_clean_df("2024-06-03", 300, base_price=150.0)
+    df_full.attrs["adjustment_mode"] = AdjustmentMode.SPLIT_ADJUSTED.value
+
+    seen_cutoffs = []
+
+    async def _fake_get_history(symbol, period="2y", interval="1d", information_cutoff=None, **kw):
+        seen_cutoffs.append((period, information_cutoff))
+        out = enforce_ohlcv_cutoff(df_full, symbol, information_cutoff, interval=interval) if information_cutoff else df_full
+        return DataResult(out, DataStatus.SUCCESS, "twelvedata", adjustment_mode="SPLIT_ADJUSTED")
+
+    mock_xgb = MagicMock()
+    mock_reg = MagicMock()
+    mock_reg.predict.side_effect = lambda arr: np.full(len(arr), 0.01)
+    mock_xgb.XGBRegressor.return_value = mock_reg
+
+    pm = PredictionModel()
+    with patch.dict("sys.modules", {"xgboost": mock_xgb}), \
+         patch("app.engines.prediction.feature_engineering.market_data.get_history", side_effect=_fake_get_history), \
+         patch("app.data.market_data_provider.market_data.get_quote", AsyncMock(side_effect=AssertionError("Must not call live get_quote under PIT"))):
+        res1 = await pm.forecast("AAPL", information_cutoff=cutoff1)
+        res2 = await pm.forecast("AAPL", information_cutoff=cutoff2)
+
+    assert not res1.get("error")
+    assert not res2.get("error")
+    assert res1["generated_at"] == cutoff1.isoformat()
+    assert res2["generated_at"] == cutoff2.isoformat()
+    assert res1["model_info"]["information_cutoff"] == cutoff1.isoformat()
+    assert res2["model_info"]["information_cutoff"] == cutoff2.isoformat()
+    assert res1["model_info"]["latest_close"] < res2["model_info"]["latest_close"]
+    assert ("2y", cutoff1) in seen_cutoffs and ("1y", cutoff1) in seen_cutoffs
+    assert ("2y", cutoff2) in seen_cutoffs and ("1y", cutoff2) in seen_cutoffs
+
+    # Fail-closed when downstream feature builder does not accept information_cutoff
+    class _NoPitFE:
+        async def build_features(self, symbol, period="2y"):
+            raise AssertionError("Should not run")
+
+    bt = Backtester()
+    bt._feature_engineer = _NoPitFE()
+    pm_fail = PredictionModel()
+    pm_fail._feature_engineer = _NoPitFE()
+    with patch.dict("sys.modules", {"xgboost": mock_xgb}):
+        with pytest.raises(PointInTimeError):
+            await bt.run_backtest("AAPL", lookback_days=20, information_cutoff=cutoff1)
+        with pytest.raises(PointInTimeError):
+            await pm_fail.forecast("AAPL", information_cutoff=cutoff1)
+
+
+@pytest.mark.asyncio
+async def test_research_engine_pit_isolation():
+    from types import SimpleNamespace
+    from app.engines.research.engine import ResearchEngine
+
+    cutoff = datetime(2025, 6, 15, 22, 0, tzinfo=timezone.utc)
+    df_full = _make_clean_df("2025-03-01", 90, base_price=100.0)
+    df_full.loc[df_full.index > pd.Timestamp("2025-06-15", tz="UTC"), "Close"] = 9999.0
+    df_full.attrs["adjustment_mode"] = AdjustmentMode.SPLIT_ADJUSTED.value
+
+    mock_data = MagicMock()
+    mock_data.get_source_label = MagicMock(return_value="TwelveData + Finnhub")
+    mock_data.get_company_info = AsyncMock(
+        return_value=DataResult(
+            {"name": "AAPL", "filed_at": "2025-06-01T00:00:00Z", "metrics": {"pe_ratio": 25.0}},
+            DataStatus.SUCCESS,
+            "finnhub",
+        )
+    )
+    mock_data.get_history = AsyncMock(
+        return_value=DataResult(df_full, DataStatus.SUCCESS, "twelvedata", adjustment_mode="SPLIT_ADJUSTED")
+    )
+
+    mock_cache = MagicMock()
+    mock_cache.set = AsyncMock()
+
+    mock_llm = MagicMock()
+    mock_llm.generate = AsyncMock(
+        return_value=SimpleNamespace(content="Report", provider="mock", model="mock", tokens_used=10, latency_ms=5.0)
+    )
+
+    engine = ResearchEngine()
+    engine._data = mock_data
+    engine._llm = mock_llm
+
+    report = await engine.generate_report("AAPL", depth="standard", cache=mock_cache, information_cutoff=cutoff)
+    assert not report.get("error")
+    assert report["generated_at"] == cutoff.isoformat()
+    assert report["information_cutoff"] == cutoff.isoformat()
+    # Live cache must NOT be polluted by historical PIT research run
+    mock_cache.set.assert_not_awaited()
+    assert report["indicators"]["sma_20"] < 500.0
+    assert report["indicators"]["vwap_20d"] < 500.0
+
+
+@pytest.mark.asyncio
+async def test_deep_research_and_market_data_pit_fail_closed_hardening():
+    from types import SimpleNamespace
+    from app.engines.rag.retriever import RAGRetriever
+    from app.engines.research.engine import ResearchEngine
+
+    cutoff = datetime(2025, 6, 15, 22, 0, tzinfo=timezone.utc)
+
+    # 1. Mixed outer-past + nested-future fundamentals must be withheld cleanly
+    mixed_fund, mixed_diag = enforce_fundamentals_cutoff(
+        {"as_of": "2025-06-01T00:00:00Z", "metrics": {"filed_at": "2025-07-01T00:00:00Z", "pe_ratio": 99.0}},
+        cutoff,
+    )
+    assert mixed_fund == {}
+    assert mixed_diag["excluded_future_fundamentals"] is True
+
+    # 2. Out-of-range Windows epoch numeric timestamp raises PointInTimeError cleanly (not OSError)
+    with pytest.raises(PointInTimeError):
+        parse_pit_timestamp(100000000000.0, require_tz=True)
+
+    # 3. MarketDataProvider get_history/get_fundamentals/get_news fail closed with PointInTimeError on naive cutoff
+    mdp = MarketDataProvider()
+    for coro in (
+        mdp.get_history("AAPL", information_cutoff="2025-06-15"),
+        mdp.get_fundamentals("AAPL", information_cutoff="2025-06-15"),
+        mdp.get_news("AAPL", information_cutoff="2025-06-15"),
+    ):
+        with pytest.raises(PointInTimeError):
+            await coro
+
+    # 4. RAGRetriever & ResearchEngine.generate_deep_research filter post-cutoff RAG chunks strictly
+    fake_store = MagicMock()
+    fake_store.has_documents.return_value = True
+    fake_store.search.return_value = [
+        {"text": "FUTURE_LEAK_2026: Company bankrupted.", "metadata": {"title": "Future Doc", "source": "Reuters", "date": "2026-12-01"}, "relevance": 0.99},
+        {"text": "UNDATED_NO_DATE: Ambiguous rumor.", "metadata": {"title": "Undated Doc", "source": "Blog", "date": "N/A"}, "relevance": 0.95},
+        {"text": "VALID_HISTORICAL_2025: Strong Q1 revenue.", "metadata": {"title": "Q1 Filing", "source": "SEC", "date": "2025-05-01"}, "relevance": 0.80},
+    ]
+    retriever = RAGRetriever()
+    retriever._vector_store = fake_store
+    ctx = retriever.retrieve_context("AAPL", "outlook", information_cutoff=cutoff)
+    assert ctx["chunks_retrieved"] == 1
+    assert ctx["pit_filtered_count"] == 2
+    assert "FUTURE_LEAK_2026" not in ctx["context_text"]
+    assert "VALID_HISTORICAL_2025" in ctx["context_text"]
+
+    df_full = _make_clean_df("2025-03-01", 90, base_price=100.0)
+    df_full.attrs["adjustment_mode"] = AdjustmentMode.SPLIT_ADJUSTED.value
+    mock_data = MagicMock()
+    mock_data.get_source_label = MagicMock(return_value="TwelveData + Finnhub")
+    mock_data.get_company_info = AsyncMock(
+        return_value=DataResult(
+            {"name": "AAPL", "filed_at": "2025-06-01T00:00:00Z", "metrics": {"pe_ratio": 25.0}},
+            DataStatus.SUCCESS,
+            "finnhub",
+        )
+    )
+    mock_data.get_history = AsyncMock(
+        return_value=DataResult(df_full, DataStatus.SUCCESS, "twelvedata", adjustment_mode="SPLIT_ADJUSTED")
+    )
+    captured_prompts = []
+
+    async def _capture_gen(messages, config):
+        captured_prompts.append(messages[-1].content)
+        return SimpleNamespace(content="Deep Report", provider="mock", model="mock", tokens_used=12, latency_ms=4.0)
+
+    mock_llm = MagicMock()
+    mock_llm.generate = AsyncMock(side_effect=_capture_gen)
+    mock_cache = MagicMock()
+    mock_cache.set = AsyncMock()
+
+    re_eng = ResearchEngine()
+    re_eng._data = mock_data
+    re_eng._llm = mock_llm
+
+    with patch("app.engines.rag.vector_store.vector_store", fake_store), \
+         patch("app.engines.rag.retriever.vector_store", fake_store):
+        deep = await re_eng.generate_deep_research("AAPL", cache=mock_cache, information_cutoff=cutoff)
+        assert not deep.get("error")
+        assert deep["information_cutoff"] == cutoff.isoformat()
+        assert len(deep["sources"]) == 1
+        assert deep["sources"][0]["title"] == "Q1 Filing"
+        assert "FUTURE_LEAK_2026" not in captured_prompts[0]
+        assert "VALID_HISTORICAL_2025" in captured_prompts[0]
+        mock_cache.set.assert_not_awaited()
+
+        # When only post-cutoff docs exist, abstain cleanly instead of hallucinating or leaking
+        fake_store.search.return_value = [
+            {"text": "FUTURE_ONLY", "metadata": {"title": "Future Only", "source": "Reuters", "date": "2026-12-01"}, "relevance": 0.99},
+        ]
+        abstained = await re_eng.generate_deep_research("AAPL", cache=mock_cache, information_cutoff=cutoff)
+        assert abstained.get("error") is True
+        assert abstained.get("abstained") is True
+        assert abstained.get("reason_code") == "PIT_RAG_CONTEXT_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+async def test_sentiment_engine_iso_published_at_decay_and_output():
+    cutoff = datetime(2025, 6, 15, 12, 0, tzinfo=timezone.utc)
+    iso_6h_ago = "2025-06-15T06:00:00Z"
+    mock_data = MagicMock()
+    mock_data.get_company_info = AsyncMock(return_value=DataResult({"name": "Apple", "filed_at": "2025-06-01T00:00:00Z"}, DataStatus.SUCCESS, "finnhub"))
+    mock_data.get_news = AsyncMock(
+        return_value=DataResult(
+            [{"title": "Strong profit growth beat", "publisher": "Reuters", "published_at": iso_6h_ago}],
+            DataStatus.SUCCESS,
+            "finnhub",
+        )
+    )
+    engine = SentimentEngine()
+    engine._data = mock_data
+    out = await engine.analyze("AAPL", information_cutoff=cutoff)
+    assert out["news_count"] == 1
+    assert out["sources"][0]["published_at"] is not None
+    assert out["sources"][0]["time_decay"] >= 0.96
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Finding 5: OHLCV Normalization Diagnostics
 # ─────────────────────────────────────────────────────────────────────────────
