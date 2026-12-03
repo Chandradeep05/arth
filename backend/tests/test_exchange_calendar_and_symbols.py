@@ -171,22 +171,22 @@ def test_is_trading_day_official_holidays():
 
 
 def test_exchange_calendar_coverage_error():
-    """Dates outside 2026 must raise CalendarCoverageError when fail_closed=True."""
+    """Dates outside verified NSE coverage (2024–2026) must raise CalendarCoverageError when fail_closed=True."""
     cal = ExchangeCalendar()
     with pytest.raises(CalendarCoverageError):
         cal.is_trading_day(date(2028, 1, 1), exchange="NSE", fail_closed=True)
     with pytest.raises(CalendarCoverageError):
-        cal.is_trading_day(date(2025, 12, 31), exchange="NSE", fail_closed=True)
+        cal.is_trading_day(date(2023, 12, 31), exchange="NSE", fail_closed=True)
 
 
 def test_exchange_calendar_special_session():
-    """Diwali Muhurat trading on 2026-11-08 is a special 1-hour session."""
+    """Diwali Muhurat trading on 2026-11-08 is a special session (14:20–15:30 IST per NSE circular)."""
     cal = ExchangeCalendar()
     muhurat_date = date(2026, 11, 8)
     assert cal.is_trading_day(muhurat_date, exchange="NSE") is True
     open_dt, close_dt = cal.get_session_open_close(muhurat_date, exchange="NSE")
-    assert open_dt.time() == time(18, 15)
-    assert close_dt.time() == time(19, 15)
+    assert open_dt.time() == time(14, 20)
+    assert close_dt.time() == time(15, 30)
 
 
 def test_get_trading_days_range():

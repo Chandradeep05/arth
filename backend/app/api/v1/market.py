@@ -44,6 +44,7 @@ from app.core.market_calendar import (
     NSE_HOLIDAYS,
     US_HOLIDAYS,
     NYSE_EARLY_CLOSES,
+    get_detailed_market_status,
     get_market_state,
     is_nse_holiday,
     is_us_holiday,
@@ -129,10 +130,12 @@ def _make_freshness(
             else:
                 ts = ts.astimezone(timezone.utc)
 
-    # When exchange is not actively open (closed, pre-market, post-market, holiday),
-    # data represents the last available price -- never falsely mark it stale.
+    # When exchange is not actively open (closed, pre-market, post-market, holiday, or unknown),
+    # market status remains strictly distinct from quote freshness.
     if market_state != "open":
-        if session_label == "Market Holiday":
+        if market_state == "unknown":
+            label = "calendar unknown"
+        elif session_label == "Market Holiday":
             label = "market holiday"
         elif market_state in ("pre-market", "pre_open"):
             label = "pre-market"
@@ -597,8 +600,10 @@ async def market_health():
     ) if health_dict else False
 
     primary_health = health_dict.get("upstox") or health_dict.get("twelvedata") or {}
-    india_state, india_label = get_market_state("india")
-    us_state, us_label = get_market_state("us")
+    india_detail = get_detailed_market_status("india")
+    us_detail = get_detailed_market_status("us")
+    india_state, india_label = india_detail.legacy_state, india_detail.label
+    us_state, us_label = us_detail.legacy_state, us_detail.label
 
     active_sources = []
     for name, h in health_dict.items():
@@ -612,7 +617,21 @@ async def market_health():
         "active_sources": active_sources,
         "status": "healthy" if all_healthy else "degraded",
         "markets": {
-            "india": {"state": india_state, "session": india_label, "exchange": "NSE"},
-            "us": {"state": us_state, "session": us_label, "exchange": "NYSE/NASDAQ"},
+            "india": {
+                "state": india_state,
+                "market_status": india_detail.status.value,
+                "session": india_label,
+                "exchange": india_detail.exchange,
+                "timezone": india_detail.timezone,
+                "calendar_verified": india_detail.calendar_coverage_verified,
+            },
+            "us": {
+                "state": us_state,
+                "market_status": us_detail.status.value,
+                "session": us_label,
+                "exchange": us_detail.exchange,
+                "timezone": us_detail.timezone,
+                "calendar_verified": us_detail.calendar_coverage_verified,
+            },
         },
     }
