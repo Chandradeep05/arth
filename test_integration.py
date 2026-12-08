@@ -377,11 +377,12 @@ try:
 
     # Simulate what _fetch_ohlcv now does: DataFrame → dict records
     dates = pd.date_range("2024-01-01", periods=30, freq="B")
+    base = np.random.rand(30) * 100 + 100
     original_df = pd.DataFrame({
-        "Open": np.random.rand(30) * 100 + 100,
-        "High": np.random.rand(30) * 100 + 105,
-        "Low": np.random.rand(30) * 100 + 95,
-        "Close": np.random.rand(30) * 100 + 100,
+        "Open": base,
+        "High": base + np.random.rand(30) * 10 + 2,
+        "Low": base - np.random.rand(30) * 10 - 2,
+        "Close": base + (np.random.rand(30) - 0.5) * 2,
         "Volume": np.random.randint(1_000_000, 50_000_000, 30),
     }, index=dates)
 
@@ -514,13 +515,14 @@ except Exception as e:
 
 
 # ══════════════════════════════════════════════════════════════════
-print(f"\n{'='*60}")
-print(f"  RESULTS: {passed} passed, {failed} failed, {skipped} skipped")
-print(f"{'='*60}")
+if __name__ == "__main__":
+    print(f"\n{'='*60}")
+    print(f"  RESULTS: {passed} passed, {failed} failed, {skipped} skipped")
+    print(f"{'='*60}")
 
-if failed > 0:
-    print(f"\n  ⚠ {failed} test(s) failed — review before deploying.")
-    sys.exit(1)
-else:
-    print(f"\n  ✅ All tests passed — integration contracts verified.")
-    sys.exit(0)
+    if failed > 0:
+        print(f"\n  ⚠ {failed} test(s) failed — review before deploying.")
+        sys.exit(1)
+    else:
+        print(f"\n  ✅ All tests passed — integration contracts verified.")
+        sys.exit(0)

@@ -86,7 +86,7 @@ class PredictionRecord(BaseModel):
 
     # Model/feature versioning
     model_version: str = "xgb-v1"
-    feature_version: str = "features-v2"
+    feature_version: str = "v1"
 
     # Evaluation status: pending | evaluating | evaluated | ungradable
     evaluation_status: str = "pending"

@@ -9,7 +9,7 @@ staleness indicators.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -85,7 +85,9 @@ class OHLCVResponse(BaseModel):
     success: bool = True
     symbol: str
     timeframe: str = "1d"
+    adjustment_mode: Optional[str] = None
     data: List[OHLCVBar]
+    diagnostics: Optional[Dict[str, Any]] = None
     freshness: FreshnessMetadata
     trace_id: str | None = None
 

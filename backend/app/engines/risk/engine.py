@@ -78,32 +78,105 @@ class RiskEngine:
     def __init__(self):
         self._data = market_data
 
-    async def compute_risk(self, symbol: str) -> Dict[str, Any]:
+    async def compute_risk(
+        self,
+        symbol: str,
+        information_cutoff: Any = None,
+    ) -> Dict[str, Any]:
         """Compute composite risk score for a symbol."""
+        from app.core.pit import (
+            enforce_fundamentals_cutoff,
+            enforce_ohlcv_cutoff,
+            parse_pit_timestamp,
+        )
         from app.data.cache import CacheManager
         from app.dependencies import get_redis
+
+        cutoff_utc = (
+            parse_pit_timestamp(information_cutoff, require_tz=True)
+            if information_cutoff is not None
+            else None
+        )
 
         dimensions = []
         factors_all: List[str] = []
 
-        # Route through cache to avoid redundant API calls.
-        # Without this, every risk request makes 2 fresh API calls
-        # (company_info + ohlcv) even though the same data was likely
-        # already fetched by the market page load.
-        redis = await get_redis()
-        cache = CacheManager(redis)
+        if hasattr(self._data, "get_history_cache_identity"):
+            primary_provider, expected_adj = self._data.get_history_cache_identity(symbol, "1d")
+        else:
+            primary_provider, expected_adj = None, "UNVERIFIED"
 
-        # Wrap MarketDataProvider calls for cache compatibility
-        # (cache expects raw data, not DataResult)
+        cache = None
+        expected_ohlcv_key = None
+        if cutoff_utc is None:
+            # Route live un-cutoff calls through Redis cache to avoid redundant API calls.
+            redis = await get_redis()
+            cache = CacheManager(redis)
+            expected_ohlcv_key = cache.ohlcv_key(
+                symbol,
+                "3mo",
+                "1d",
+                adjustment_mode=expected_adj,
+                provider=primary_provider,
+            )
+
         async def _fetch_company(symbol, **kw):
+            if cutoff_utc is not None:
+                try:
+                    result = await self._data.get_company_info(symbol, information_cutoff=cutoff_utc)
+                except TypeError:
+                    result = await self._data.get_company_info(symbol)
+                data = result.data if result.available else None
+                if not data:
+                    return None
+                filtered, _ = enforce_fundamentals_cutoff(data, cutoff_utc)
+                return filtered or None
             result = await self._data.get_company_info(symbol)
             return result.data if result.available else None
 
         async def _fetch_ohlcv(symbol, period="3mo", interval="1d", **kw):
-            result = await self._data.get_history(symbol, period=period, interval=interval)
+            from app.data.market_data_provider import (
+                AdjustmentMode,
+                reconcile_ohlcv_diagnostics_summary,
+                summarize_ohlcv_diagnostics,
+            )
+            if cutoff_utc is not None:
+                try:
+                    result = await self._data.get_history(
+                        symbol, period=period, interval=interval, information_cutoff=cutoff_utc
+                    )
+                except TypeError:
+                    result = await self._data.get_history(symbol, period=period, interval=interval)
+            else:
+                result = await self._data.get_history(symbol, period=period, interval=interval)
             if not result.available or result.data is None:
                 return None
             df = result.data
+            raw_diag = getattr(result, "diagnostics", None) or (
+                df.attrs.get("normalization_diagnostics") if isinstance(getattr(df, "attrs", None), dict) else None
+            )
+            pit_dropped = 0
+            if cutoff_utc is not None and isinstance(df, pd.DataFrame) and not df.empty:
+                pre_pit_len = len(df)
+                df = enforce_ohlcv_cutoff(df, symbol, cutoff_utc, interval=interval)
+                pit_dropped = max(0, pre_pit_len - len(df))
+                if df is None or df.empty:
+                    return None
+            raw_res_adj = getattr(result, "adjustment_mode", None)
+            if not isinstance(raw_res_adj, str):
+                raw_res_adj = None
+            raw_df_adj = df.attrs.get("adjustment_mode") if isinstance(getattr(df, "attrs", None), dict) else None
+            actual_adj = raw_res_adj or raw_df_adj or AdjustmentMode.UNVERIFIED.value
+            actual_src = getattr(result, "source", None)
+            if not isinstance(actual_src, str) or not actual_src:
+                actual_src = primary_provider or "unknown"
+            diag_summary = (
+                reconcile_ohlcv_diagnostics_summary(
+                    raw_diag, len(df), pit_dropped_future_bars=pit_dropped
+                )
+                if raw_diag is not None and cutoff_utc is not None
+                else summarize_ohlcv_diagnostics(raw_diag)
+            )
             # Serialize DataFrame to cache-safe canonical dict-of-records matching OHLCVBar
             if isinstance(df, pd.DataFrame) and not df.empty:
                 bars = []
@@ -116,35 +189,82 @@ class RiskEngine:
                         "close": float(row["Close"]),
                         "volume": int(row["Volume"]),
                     })
-                return {"bars": bars}
+                payload: Dict[str, Any] = {
+                    "bars": bars,
+                    "_source": actual_src,
+                    "_adjustment_mode": actual_adj,
+                }
+                if diag_summary is not None:
+                    payload["_diagnostics"] = diag_summary
+                if expected_ohlcv_key is not None and cache is not None:
+                    actual_key = cache.ohlcv_key(
+                        symbol,
+                        period,
+                        interval,
+                        adjustment_mode=actual_adj,
+                        provider=actual_src,
+                    )
+                    if actual_key != expected_ohlcv_key:
+                        payload["_cache_write_key"] = actual_key
+                return payload
             return None
 
-        company = await cache.get_or_fetch(
-            key=cache.company_key(symbol),
-            fetch_func=_fetch_company,
-            ttl=3600,  # 1 hour — fundamentals don't change intraday
-            symbol=symbol,
-        )
+        if cache is not None and expected_ohlcv_key is not None:
+            company = await cache.get_or_fetch(
+                key=cache.company_key(symbol),
+                fetch_func=_fetch_company,
+                ttl=3600,  # 1 hour — fundamentals don't change intraday
+                symbol=symbol,
+            )
 
-        ohlcv_result = await cache.get_or_fetch(
-            key=cache.ohlcv_key(symbol, "3mo", "1d"),
-            fetch_func=_fetch_ohlcv,
-            ttl=300,  # 5 min — price data
-            symbol=symbol, period="3mo", interval="1d",
-        )
+            ohlcv_result = await cache.get_or_fetch(
+                key=expected_ohlcv_key,
+                fetch_func=_fetch_ohlcv,
+                ttl=300,  # 5 min — price data
+                symbol=symbol, period="3mo", interval="1d",
+            )
+        else:
+            # Never read from or write to live Redis caches under a historical PIT cutoff
+            company = await _fetch_company(symbol)
+            ohlcv_result = await _fetch_ohlcv(symbol, period="3mo", interval="1d")
 
-        # Unwrap OHLCV from cache format → reconstruct DataFrame
+        # Unwrap OHLCV from cache format → reconstruct DataFrame preserving provenance & diagnostics
+        from app.data.market_data_provider import (
+            AdjustmentMode,
+            ensure_consistent_adjustment_mode,
+            normalize_ohlcv,
+            summarize_ohlcv_diagnostics,
+            sync_adjustment_mode_attr,
+        )
         ohlcv = None
+        prov_adj = AdjustmentMode.UNVERIFIED.value
+        ohlcv_diag = None
         if isinstance(ohlcv_result, dict):
             ohlcv_result.pop("_cache_hit", None)
             ohlcv_result.pop("_cached_at", None)
-            ohlcv_result.pop("_cache_source", None)
+            ohlcv_result.pop("_cache_write_key", None)
+            cache_source_meta = ohlcv_result.pop("_cache_source", None)
+            prov_source = ohlcv_result.pop("_source", None) or cache_source_meta or primary_provider or "cache"
+            prov_adj = ohlcv_result.pop("_adjustment_mode", None) or AdjustmentMode.UNVERIFIED.value
+            ohlcv_diag = summarize_ohlcv_diagnostics(ohlcv_result.pop("_diagnostics", None))
             bars = ohlcv_result.get("bars")
             if bars and isinstance(bars, list):
-                from app.data.market_data_provider import normalize_ohlcv
-                ohlcv = normalize_ohlcv(bars, "cache")
+                ohlcv = normalize_ohlcv(bars, source=prov_source, adjustment_mode=prov_adj)
+                if ohlcv is not None and not ohlcv.empty:
+                    prov_adj = ensure_consistent_adjustment_mode([ohlcv], allow_unverified=True).value
+                    if ohlcv_diag is not None:
+                        ohlcv.attrs["normalization_diagnostics"] = ohlcv_diag
         elif isinstance(ohlcv_result, pd.DataFrame):
-            ohlcv = ohlcv_result
+            ohlcv_diag = summarize_ohlcv_diagnostics(
+                ohlcv_result.attrs.get("normalization_diagnostics")
+                if isinstance(getattr(ohlcv_result, "attrs", None), dict)
+                else None
+            )
+            ohlcv = sync_adjustment_mode_attr(ohlcv_result, AdjustmentMode.UNVERIFIED.value)
+            if not ohlcv.empty:
+                prov_adj = ensure_consistent_adjustment_mode([ohlcv], allow_unverified=True).value
+                if ohlcv_diag is not None:
+                    ohlcv.attrs["normalization_diagnostics"] = ohlcv_diag
 
         # Clean cache metadata from company
         if company:
@@ -206,15 +326,31 @@ class RiskEngine:
         available_count = sum(1 for d in dimensions if d.get("available", True))
         confidence = round(available_count / len(dimensions) * 100, 1) if dimensions else 0.0
 
+        if ohlcv is not None and prov_adj == "UNVERIFIED":
+            vol_factors.append("Price adjustment semantics unverified (short-window assessment only)")
+        if ohlcv_diag and (
+            ohlcv_diag.get("dropped_rows", 0) > 0
+            or ohlcv_diag.get("quarantined_bars", 0) > 0
+            or ohlcv_diag.get("discontinuity_count", 0) > 0
+        ):
+            vol_factors.append(
+                f"OHLCV anomalies/quarantine detected (dropped={ohlcv_diag.get('dropped_rows', 0)}, "
+                f"quarantined={ohlcv_diag.get('quarantined_bars', 0)}, "
+                f"discontinuities={ohlcv_diag.get('discontinuity_count', 0)})"
+            )
+
         return {
             "available": not all_unavail,
             "symbol": symbol.upper(),
+            "ohlcv_adjustment_mode": prov_adj if (ohlcv is not None and not getattr(ohlcv, "empty", False)) else None,
+            "data_quality_diagnostics": ohlcv_diag,
+            "information_cutoff": cutoff_utc.isoformat() if cutoff_utc is not None else None,
             "composite_score": round(composite, 1) if composite is not None else None,
             "composite_label": self._risk_label(composite) if composite is not None else "Insufficient data",
             "dimensions": dimensions,
             "sector": sector,
             "confidence": confidence,
-            "computed_at": datetime.now(timezone.utc).isoformat(),
+            "computed_at": (cutoff_utc or datetime.now(timezone.utc)).isoformat(),
             "disclaimer": (
                 "⚠ Risk scores are probabilistic assessments, not guarantees. "
                 "Past risk patterns may not predict future outcomes."

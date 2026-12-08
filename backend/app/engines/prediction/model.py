@@ -59,18 +59,33 @@ class PredictionModel:
         self._feature_engineer = FeatureEngineer()
         self._forecast_cache: Dict[str, tuple[Dict[str, Any], float]] = {}
 
-    async def forecast(self, symbol: str) -> Dict[str, Any]:
+    async def forecast(
+        self,
+        symbol: str,
+        information_cutoff: Any = None,
+    ) -> Dict[str, Any]:
         """Generate 5-day forecast with SHAP explanations.
 
         Returns cached forecast if available within 10 minutes.
         Uses per-symbol concurrency lock to prevent duplicate XGBoost training.
+        When ``information_cutoff`` is supplied, isolates cache, enforces strict
+        point-in-time boundaries on feature generation, and sources the latest
+        close strictly from cutoff-filtered history rather than live quotes.
         """
+        from app.core.pit import PointInTimeError, parse_pit_timestamp
+
         sym = symbol.upper()
+        cutoff_utc = (
+            parse_pit_timestamp(information_cutoff, require_tz=True)
+            if information_cutoff is not None
+            else None
+        )
+        cache_key = f"{sym}::pit::{cutoff_utc.isoformat()}" if cutoff_utc is not None else sym
         now = time.time()
 
         # Fast-path cache check
-        if sym in self._forecast_cache:
-            data, exp = self._forecast_cache[sym]
+        if cache_key in self._forecast_cache:
+            data, exp = self._forecast_cache[cache_key]
             if now < exp:
                 return dict(data)
 
@@ -78,17 +93,89 @@ class PredictionModel:
             lock = await _get_symbol_lock(sym)
             async with lock:
                 now = time.time()
-                if sym in self._forecast_cache:
-                    data, exp = self._forecast_cache[sym]
+                if cache_key in self._forecast_cache:
+                    data, exp = self._forecast_cache[cache_key]
                     if now < exp:
                         return dict(data)
 
                 import xgboost as xgb
                 from sklearn.metrics import r2_score, mean_absolute_error
 
+                from app.data.market_data_provider import (
+                    AdjustmentModeConflictError,
+                    ensure_consistent_adjustment_mode,
+                )
+
                 # Build features (2 years of daily data)
-                X, y = await self._feature_engineer.build_features(symbol, period="2y")
-                live_features = await self._feature_engineer.build_live_features(symbol)
+                if cutoff_utc is not None:
+                    try:
+                        X, y = await self._feature_engineer.build_features(
+                            symbol,
+                            period="2y",
+                            information_cutoff=cutoff_utc,
+                        )
+                    except TypeError as exc:
+                        raise PointInTimeError(
+                            f"FeatureEngineer.build_features does not enforce information_cutoff: {exc}"
+                        ) from exc
+                else:
+                    X, y = await self._feature_engineer.build_features(symbol, period="2y")
+
+                hist_adj = X.attrs.get("adjustment_mode")
+                if cutoff_utc is not None:
+                    live_kwargs: Dict[str, Any] = {"information_cutoff": cutoff_utc}
+                    if hist_adj is not None:
+                        live_kwargs["expected_adjustment_mode"] = hist_adj
+                    try:
+                        live_features = await self._feature_engineer.build_live_features(
+                            symbol, **live_kwargs
+                        )
+                    except TypeError as exc:
+                        if "expected_adjustment_mode" in live_kwargs:
+                            try:
+                                live_features = await self._feature_engineer.build_live_features(
+                                    symbol, information_cutoff=cutoff_utc
+                                )
+                            except TypeError as inner_exc:
+                                raise PointInTimeError(
+                                    f"FeatureEngineer.build_live_features does not enforce information_cutoff: {inner_exc}"
+                                ) from inner_exc
+                        else:
+                            raise PointInTimeError(
+                                f"FeatureEngineer.build_live_features does not enforce information_cutoff: {exc}"
+                            ) from exc
+                elif hist_adj is not None:
+                    try:
+                        live_features = await self._feature_engineer.build_live_features(
+                            symbol,
+                            expected_adjustment_mode=hist_adj,
+                        )
+                    except TypeError:
+                        live_features = await self._feature_engineer.build_live_features(symbol)
+                else:
+                    live_features = await self._feature_engineer.build_live_features(symbol)
+
+                live_adj = getattr(self._feature_engineer, "_last_live_adjustment_mode", {}).get(sym)
+                if X.attrs.get("feature_version") is not None or hist_adj is not None or live_adj is not None:
+                    adj_frames: Dict[str, pd.DataFrame] = {"historical": X}
+                    if live_adj is not None:
+                        live_ref = pd.DataFrame({"_ref": [1.0]})
+                        live_ref.attrs["adjustment_mode"] = live_adj
+                        adj_frames["live"] = live_ref
+                    verified_adj = ensure_consistent_adjustment_mode(adj_frames, allow_unverified=False)
+                    hist_adj = verified_adj.value
+
+                expected_cols = list(self._feature_engineer.FEATURE_NAMES)
+                if X.attrs.get("feature_version") is not None:
+                    if X.attrs.get("feature_version") != self._feature_engineer.ACTIVE_FEATURE_VERSION:
+                        raise ValueError(
+                            f"Feature version mismatch for {symbol}: "
+                            f"expected {self._feature_engineer.ACTIVE_FEATURE_VERSION}, got {X.attrs.get('feature_version')}"
+                        )
+                    if list(X.columns) != expected_cols:
+                        raise ValueError(
+                            f"Feature schema mismatch for {symbol}: expected {expected_cols}, got {list(X.columns)}"
+                        )
 
                 logger.info(
                     "prediction_training",
@@ -102,6 +189,12 @@ class PredictionModel:
                 train_end = max(0, split_idx - 5)
                 X_train, y_train = X.iloc[:train_end], y.iloc[:train_end]
                 X_val, y_val = X.iloc[split_idx:], y.iloc[split_idx:]
+                min_train = 10 if X.attrs.get("feature_version") is not None else 1
+                if len(X_train) < min_train or len(X_val) < 1:
+                    raise ValueError(
+                        f"Insufficient post-warmup training/validation samples for {symbol}: "
+                        f"train={len(X_train)}, val={len(X_val)}"
+                    )
 
                 # Train XGBoost
                 model = xgb.XGBRegressor(
@@ -130,15 +223,24 @@ class PredictionModel:
                 mae = float(mean_absolute_error(y_val, y_pred_val))
 
                 # Predict live
-                live_df = pd.DataFrame([live_features])
-                live_df = live_df[X.columns]  # Ensure column order matches
+                missing_live = [c for c in X.columns if c not in live_features]
+                if missing_live:
+                    raise ValueError(
+                        f"Live feature schema missing columns {missing_live} for {symbol}; abstaining."
+                    )
+                live_df = pd.DataFrame([{c: live_features[c] for c in X.columns}])[X.columns].astype(float)
                 # Sanitize infinities → NaN. Preserve NaN for fundamental columns
                 # (pe_ratio, pb_ratio, market_cap_log) — XGBoost handles NaN natively.
-                # Fill other NaNs with 0 to avoid errors in non-fundamental features.
+                # Technical features must be valid and non-null; reject and abstain if missing.
                 _NAN_PRESERVE = {"pe_ratio", "pb_ratio", "market_cap_log"}
                 live_df = live_df.replace([np.inf, -np.inf], np.nan)
-                fill_cols = [c for c in live_df.columns if c not in _NAN_PRESERVE]
-                live_df[fill_cols] = live_df[fill_cols].fillna(0)
+                non_fund_cols = [c for c in live_df.columns if c not in _NAN_PRESERVE]
+                invalid_cols = [c for c in non_fund_cols if live_df[c].isna().any()]
+                if invalid_cols:
+                    raise ValueError(
+                        f"Features {invalid_cols} contain NaN or non-finite values for {symbol}. "
+                        f"Abstaining from prediction to prevent false zero-imputation signals."
+                    )
                 live_pred = await asyncio.to_thread(model.predict, live_df)
                 predicted_return = float(live_pred[0])
 
@@ -176,16 +278,27 @@ class PredictionModel:
                 del model, X_train, X_val, y_train, y_val
                 gc.collect()
 
-                # Fetch latest close price using market_data
-                from app.data.market_data_provider import market_data
-                quote_result = await market_data.get_quote(symbol)
-                if quote_result.available and quote_result.data:
-                    latest_close = quote_result.data.get("price")
-                    latest_close_ts = datetime.now(timezone.utc).isoformat()
+                # Fetch latest close strictly from cutoff-compliant history under PIT cutoff;
+                # only query live quotes on un-cutoff live forecasts.
+                if cutoff_utc is not None:
+                    live_meta = getattr(self._feature_engineer, "_last_live_bar_meta", {}).get(sym)
+                    if live_meta:
+                        latest_close = live_meta.get("close")
+                        latest_close_ts = live_meta.get("timestamp")
+                    else:
+                        latest_close = None
+                        latest_close_ts = cutoff_utc.isoformat()
                 else:
-                    latest_close = None
-                    latest_close_ts = None
+                    from app.data.market_data_provider import market_data
+                    quote_result = await market_data.get_quote(symbol)
+                    if quote_result.available and quote_result.data:
+                        latest_close = quote_result.data.get("price")
+                        latest_close_ts = datetime.now(timezone.utc).isoformat()
+                    else:
+                        latest_close = None
+                        latest_close_ts = None
 
+                generated_at_iso = (cutoff_utc or datetime.now(timezone.utc)).isoformat()
                 result = {
                     "symbol": symbol.upper(),
                     "prediction": {
@@ -204,6 +317,9 @@ class PredictionModel:
                         "r2_score": round(r2, 4),
                         "mae": round(mae, 6),
                         "fit_quality": "poor" if r2 < 0 else "moderate" if r2 < 0.1 else "good",
+                        "adjustment_mode": hist_adj,
+                        "information_cutoff": cutoff_utc.isoformat() if cutoff_utc is not None else None,
+                        "data_quality_diagnostics": X.attrs.get("normalization_diagnostics"),
                         "latest_close": latest_close,
                         "latest_close_timestamp": latest_close_ts,
                     },
@@ -214,21 +330,31 @@ class PredictionModel:
                         "solely on model outputs. Past performance does not predict "
                         "future results."
                     ),
-                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                    "generated_at": generated_at_iso,
                 }
 
-                self._forecast_cache[sym] = (result, time.time() + 600)  # 10 min TTL from completion
+                self._forecast_cache[cache_key] = (result, time.time() + 600)  # 10 min TTL from completion
                 return result
 
+        except PointInTimeError:
+            raise
         except Exception as e:
-            logger.error("prediction_failed", symbol=symbol, error=str(e))
+            from app.data.market_data_provider import AdjustmentModeConflictError
+            is_adj_conflict = isinstance(e, AdjustmentModeConflictError)
+            logger.error("prediction_failed", symbol=symbol, error=str(e), adjustment_conflict=is_adj_conflict)
             gc.collect()
-            return {
+            out: Dict[str, Any] = {
                 "symbol": symbol.upper(),
                 "error": True,
                 "message": f"Could not generate prediction: {str(e)}",
-                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "generated_at": (cutoff_utc or datetime.now(timezone.utc)).isoformat(),
             }
+            if cutoff_utc is not None:
+                out["information_cutoff"] = cutoff_utc.isoformat()
+            if is_adj_conflict:
+                out["abstained"] = True
+                out["reason_code"] = "ADJUSTMENT_MODE_CONFLICT"
+            return out
 
     def _compute_shap(
         self, model, live_df: pd.DataFrame, feature_names: List[str]
